@@ -1,5 +1,5 @@
 """
-AstrBot 模型用量统计插件 v3.0.4
+AstrBot 模型用量统计插件 v3.0.6
 
 功能描述：
 - 统计全部模型的调用次数、Token 消耗和趋势排行
@@ -7,7 +7,7 @@ AstrBot 模型用量统计插件 v3.0.4
 - 支持低开销增量扫描与自动清理
 
 作者: 往昔的涟漪
-版本: 3.0.4
+版本: 3.0.6
 日期: 2026-08-07
 """
 
@@ -41,7 +41,7 @@ from .core.api import ApiHandler
     "astrbot_plugin_session_usage_stats",
     "往昔的涟漪",
     "统计全部模型调用次数、Token 消耗与趋势排行，支持每日用量告警推送",
-    "3.0.4",
+    "3.0.6",
     "https://github.com/CyreneLian/astrbot_plugin_session_usage_stats",
 )
 class SessionUsageStatsPlugin(Star):
@@ -316,7 +316,8 @@ class SessionUsageStatsPlugin(Star):
     ) -> list[dict[str, Any]]:
         keys = [str(k) for k in (bucket_keys or []) if str(k)]
         if keys:
-            query_bucket_type = "hour"
+            # 根据 bucket_type 推断查询桶：24h/7d 用 hour 桶，30天及以上用 day 桶
+            query_bucket_type = "hour" if bucket_type in ("day", "week") else "day"
             min_key = min(keys)
             max_key = max(keys)
             sql = """
@@ -366,10 +367,12 @@ class SessionUsageStatsPlugin(Star):
             })
         return out
 
-    def _query_stored_hour_rows_for_trend(self, hour_keys: list[str]) -> list[dict[str, Any]]:
-        keys = [str(k) for k in (hour_keys or []) if str(k)]
+    def _query_stored_rows_for_trend(self, keys: list[str], bucket_type: str = "day") -> list[dict[str, Any]]:
+        keys = [str(k) for k in (keys or []) if str(k)]
         if not keys:
             return []
+        # 根据 bucket_type 推断查询桶：24h/7d 用 hour 桶，30天及以上用 day 桶
+        query_bucket_type = "hour" if bucket_type in ("day", "week") else "day"
         min_key = min(keys)
         max_key = max(keys)
         sql = """
@@ -377,12 +380,12 @@ class SessionUsageStatsPlugin(Star):
                    SUM(round_count), SUM(user_message_count), SUM(bot_message_count),
                    SUM(input_tokens), SUM(output_tokens), SUM(total_tokens)
             FROM usage_stats
-            WHERE bucket_type='hour' AND bucket_key >= ? AND bucket_key <= ?
+            WHERE bucket_type=? AND bucket_key >= ? AND bucket_key <= ?
             GROUP BY platform_id, session_id, bucket_key
         """
         conn = sqlite3.connect(self.db_path, timeout=10)
         try:
-            rows = conn.execute(sql, [min_key, max_key]).fetchall()
+            rows = conn.execute(sql, [query_bucket_type, min_key, max_key]).fetchall()
         finally:
             conn.close()
         out: list[dict[str, Any]] = []
@@ -403,9 +406,19 @@ class SessionUsageStatsPlugin(Star):
     def _query_rolling_usage(self, bucket_type: str, platform_id: str | None = None, session_id: str | None = None):
         start, end, window_label, cst = self._rolling_window(bucket_type)
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
-        hour_keys = self._rolling_hour_bucket_keys(start, end, cst)
 
-        for row in self._query_stored_bucket_rows(bucket_type, platform_id, session_id, hour_keys):
+        # 智能选择桶类型：24h/7d 用 hour 桶，30天及以上用 day 桶（避免 hour 桶 30 天清理限制）
+        if bucket_type in ("day", "week"):
+            keys = self._rolling_hour_bucket_keys(start, end, cst)
+        else:
+            keys = []
+            cur_day = start.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
+            end_day = end.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
+            while cur_day <= end_day:
+                keys.append(cur_day.strftime("%Y-%m-%d"))
+                cur_day += timedelta(days=1)
+
+        for row in self._query_stored_bucket_rows(bucket_type, platform_id, session_id, keys):
             key = (str(row["platform_id"]), str(row["session_id"]))
             grouped[key] = row
 

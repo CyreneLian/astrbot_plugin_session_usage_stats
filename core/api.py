@@ -162,17 +162,32 @@ class ApiHandler:
             sessions_by_key: dict[str, set[str]] = {k: set() for k in labels}
 
             # 线程池中异步查询
-            hour_rows = await self.plugin.db.run_async(
-                self.plugin._query_stored_hour_rows_for_trend, self.plugin._rolling_hour_bucket_keys(start, end, cst)
+            # 智能选择桶类型：24h/7d 用 hour 桶，30天及以上用 day 桶
+            if bucket_type in ("day", "week"):
+                trend_keys = self.plugin._rolling_hour_bucket_keys(start, end, cst)
+            else:
+                trend_keys = []
+                cur_day = start.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
+                end_day = end.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
+                while cur_day <= end_day:
+                    trend_keys.append(cur_day.strftime("%Y-%m-%d"))
+                    cur_day += timedelta(days=1)
+
+            trend_rows = await self.plugin.db.run_async(
+                self.plugin._query_stored_rows_for_trend, trend_keys, bucket_type
             )
             filled_keys: set[tuple[str, str, str]] = set()
 
-            for row in hour_rows:
+            for row in trend_rows:
                 try:
-                    hour_dt = datetime.strptime(row["bucket_key"], "%Y-%m-%d %H").replace(tzinfo=cst)
+                    bk = row["bucket_key"]
+                    if " " in bk:
+                        row_dt = datetime.strptime(bk, "%Y-%m-%d %H").replace(tzinfo=cst)
+                    else:
+                        row_dt = datetime.strptime(bk, "%Y-%m-%d").replace(tzinfo=cst)
                 except Exception:
                     continue
-                key = key_of(hour_dt)
+                key = key_of(row_dt)
                 if key not in empty:
                     continue
                 item = empty[key]

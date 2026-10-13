@@ -401,7 +401,7 @@ body:not(.is-loading) .panel,body:not(.is-loading) .card{transition:opacity .2s}
       <div class="table-wrap"><table id="limitsTable"></table></div>
     </section>
   </div>
-  <div class="watermark">轻量 SVG/CSS 图表 · Top N 与表格滚动保护 · 关闭页面后前端图表内存会被浏览器回收 · <span id="buildMark" style="color:#e67e22;font-weight:600">构建 2026-09-17 23:41</span></div>
+  <div class="watermark">轻量 SVG/CSS 图表 · Top N 与表格滚动保护 · 关闭页面后前端图表内存会被浏览器回收</div>
 </div>
 <script src="/api/plugin/page/bridge-sdk.js"></script>
 <script>
@@ -1123,7 +1123,9 @@ function setLimitsMode(on){
   $('limitsView').style.display=on?'':'none';
   $('btn-limits').textContent=on?'返回统计':'限制与告警';
   $('pageTitle').textContent=on?'限制与告警仪表盘':'模型用量统计仪表盘';
-  if(on)loadLimits();else{zeroRollOnce=true;renderAll();}
+  // 限制与告警按北京时间自然日统计（今日 00:00 起算），副标题不能沿用统计视图的滚动窗口标签
+  if(on){$('subtitle').textContent='今日 · 共 0 个会话';loadLimits()}
+  else{zeroRollOnce=true;renderAll();const cd=dataCache.get(currentTab);$('subtitle').textContent=cd?cd.subtitle:''}
 }
 async function loadLimits(){
   status('加载中...','loading');
@@ -1139,6 +1141,7 @@ async function loadLimits(){
 }
 function renderLimits(){
   if(!limitsData)return;
+  $('subtitle').textContent='今日 · 共 '+(limitsData.sessions||[]).length+' 个会话';
   const d=limitsData.defaults, unit=d.limit_mode==='rounds'?'轮':'Token', aunit=d.alert_mode==='rounds'?'轮':'Token';
   function defsRow(k,v){return '<div class="defs-row"><span>'+k+'</span><b>'+v+'</b></div>'}
   $('limitsDefaults').innerHTML=
@@ -1159,7 +1162,7 @@ function renderLimitsTable(){
   if(!limitsData)return;
   const q=($('limits-search').value||'').trim().toLowerCase();
   const list=(limitsData.sessions||[]).map((s,i)=>({...s,__i:i})).filter(s=>!q||s.platform_id.toLowerCase().includes(q)||s.session_id.toLowerCase().includes(q));
-  $('limitsHint').textContent=`今日活跃会话 ${list.length} 个`;
+  $('limitsHint').textContent=`今日活跃会话 ${list.length} 个 · 今日为 0 点到 24 点。`;
   if(!list.length){$('limitsTable').innerHTML='<tbody><tr><td style="padding:20px;color:var(--muted)">今日暂无活跃会话</td></tr></tbody>';return}
   const head='<thead><tr><th>平台</th><th>会话 ID</th><th>今日Token</th><th>今日轮数</th><th>限制</th><th>限制值</th><th>告警</th><th>告警阈值</th><th>操作</th></tr></thead>';
   $('limitsTable').innerHTML=head+`<tbody>${list.map(limitsRowHtml).join('')}</tbody>`;
