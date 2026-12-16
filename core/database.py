@@ -136,6 +136,37 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    def get_sync_cursor(self, state_key: str) -> int:
+        """读取主库统计表增量同步游标（通用 key）"""
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT last_message_id FROM scan_state WHERE state_key = ?",
+                (str(state_key),),
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    def set_sync_cursor(self, state_key: str, cursor_id: int):
+        """保存主库统计表增量同步游标（通用 key）"""
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            now = datetime.now().isoformat(timespec="seconds")
+            conn.execute(
+                """
+                INSERT INTO scan_state(state_key, last_message_id, last_scan_at, clear_at)
+                VALUES (?, ?, ?, NULL)
+                ON CONFLICT(state_key) DO UPDATE SET
+                    last_message_id=excluded.last_message_id,
+                    last_scan_at=excluded.last_scan_at
+                """,
+                (str(state_key), int(cursor_id), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def get_provider_stats_cursor(self) -> int:
         """获取主库 provider_stats 增量同步游标（同步，供外部线程池调用）"""
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -494,20 +525,34 @@ class DatabaseManager:
                 """
                 UPDATE model_call_stats SET
                     call_count = MAX(0, call_count - ?),
-                    input_tokens = MAX(0, input_tokens - ?),
-                    output_tokens = MAX(0, output_tokens - ?),
-                    total_tokens = MAX(0, total_tokens - ?),
+                    input_tokens = CASE WHEN call_count - ? <= 0 THEN 0 ELSE MAX(0, input_tokens - ?) END,
+                    output_tokens = CASE WHEN call_count - ? <= 0 THEN 0 ELSE MAX(0, output_tokens - ?) END,
+                    total_tokens = CASE WHEN call_count - ? <= 0 THEN 0 ELSE MAX(0, total_tokens - ?) END,
                     updated_at = ?
                 WHERE platform_id='system' AND session_id='__background__'
                   AND bucket_type=? AND bucket_key=?
                   AND model_name=? AND provider_name=?
                 """,
                 (
-                    int(call_dec), int(input_dec), int(output_dec), int(total_dec),
+                    int(call_dec),
+                    int(call_dec), int(input_dec),
+                    int(call_dec), int(output_dec),
+                    int(call_dec), int(total_dec),
                     datetime.now().isoformat(timespec="seconds"),
                     bucket_type, bucket_key,
                     model_name, provider_name,
                 ),
+            )
+            # 调用次数已扣完的桶不应再残留 Token/空行（wrapper 与 provider_stats 口径可能略差）
+            conn.execute(
+                """
+                DELETE FROM model_call_stats
+                WHERE platform_id='system' AND session_id='__background__'
+                  AND bucket_type=? AND bucket_key=?
+                  AND model_name=? AND provider_name=?
+                  AND call_count <= 0 AND total_tokens <= 0
+                """,
+                (bucket_type, bucket_key, model_name, provider_name),
             )
             conn.commit()
         finally:

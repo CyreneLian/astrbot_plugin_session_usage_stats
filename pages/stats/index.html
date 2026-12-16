@@ -208,10 +208,16 @@ td.right,th.right{text-align:right}
 #modelDonut .legend::-webkit-scrollbar-thumb:hover{background:rgba(148,163,184,.7)}
 #modelDonut .legend::-webkit-scrollbar-track{background:transparent}
 #modelDonut .legend-item{flex-shrink:0}
-#modelDonut .legend-item.has-others{cursor:default;position:relative}
-#modelDonut .legend-item.has-others:hover{background:var(--soft);border-radius:6px}
-#modelDonut .others-hint{color:var(--subtle);font-size:10px;margin-left:2px;transition:color .15s}
-#modelDonut .legend-item.has-others:hover .others-hint{color:var(--primary)}
+.legend-item.has-others{cursor:default;position:relative}
+.legend-item.has-others:hover,.legend-item.has-others:focus{background:var(--soft);border-radius:6px}
+.others-hint{color:var(--subtle);font-size:10px;margin-left:2px;transition:color .15s}
+.legend-item.has-others:hover .others-hint,.legend-item.has-others:focus .others-hint{color:var(--primary)}
+.legend-item:focus-visible{outline:2px solid var(--primary);outline-offset:2px;border-radius:8px}
+/* 平台占比：图例固定最多三项（前 2 个平台 + 其他），全部直接展示，无需滚动 */
+.platform-legend{display:flex;flex-direction:column;flex:0 0 auto}
+.platform-legend .legend-item{flex-shrink:0}
+.trend-hit:focus{outline:none}
+.trend-hit:focus-visible{stroke:var(--primary);stroke-width:2}
 #topBars .bars{
   height:100%;
   display:flex;
@@ -221,7 +227,7 @@ td.right,th.right{text-align:right}
 #topBars .bar-row{
   grid-template-columns:150px minmax(260px,1fr) 150px;
   gap:14px;
-  padding:9px 0;
+  padding:6px 0;
   min-width:0;
 }
 #topBars .sid-cell,
@@ -378,7 +384,7 @@ body:not(.is-loading) .panel,body:not(.is-loading) .card{transition:opacity .2s}
     <section class="panel wide">
       <h3>明细表格 <small id="tableHint"></small></h3>
       <div class="table-tools">
-        <input class="input" id="search" placeholder="搜索平台或会话 ID..."/>
+        <input class="input" id="search" aria-label="搜索平台或会话 ID" placeholder="搜索平台或会话 ID..."/>
         <div class="mini-switch table-sort" id="tableSortSwitch" title="再次点击当前排序项可切换升序/降序">
           <button class="on" data-sort="total_tokens">Token ↓</button>
           <button data-sort="round_count">轮数</button>
@@ -395,7 +401,7 @@ body:not(.is-loading) .panel,body:not(.is-loading) .card{transition:opacity .2s}
     <section class="panel wide">
       <h3>会话限制与告警 <small id="limitsHint">今日活跃会话</small></h3>
       <div class="table-tools">
-        <input class="input" id="limits-search" placeholder="搜索平台或会话 ID..."/>
+        <input class="input" id="limits-search" aria-label="搜索平台或会话 ID" placeholder="搜索平台或会话 ID..."/>
         <span class="limits-hint">留空跟随插件默认值；开关可豁免或单独启用具体会话，但需要开启对应总开关。</span>
       </div>
       <div class="table-wrap"><table id="limitsTable"></table></div>
@@ -410,8 +416,18 @@ let currentTab='day', rows=[], trendRows=[], modelRows=[], allModelRows=[], quer
 const REDUCED=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 let zeroRollOnce=false;
 const modelStatsCache=new Map();
+const modelCacheTs=new Map();
 const dataCache=new Map();
+const CACHE_TTL=30000;
+let loadSeq=0, modelLoadSeq=0, limitsLoadSeq=0;
+let lastStatsLoadedAt=0, _limitsLoadedAt=0;
+let searchTimer=null, limitsSearchTimer=null, trendResizeTimer=null;
+let _cardRafs=[];
+const TABLE_PAGE=60;
+let _tableData=[], _tableLimit=TABLE_PAGE;
 function modelCacheKey(tab,scope){return `${tab}:${scope}`}
+function modelCacheFresh(tab,scope){const k=modelCacheKey(tab,scope);return modelStatsCache.has(k)&&(Date.now()-(modelCacheTs.get(k)||0)<CACHE_TTL)}
+function setModelCache(tab,scope,rows){const k=modelCacheKey(tab,scope);modelStatsCache.set(k,rows);modelCacheTs.set(k,Date.now())}
 const colors=['#5e71ee','#44e4c2','#ef6ca1','#ebb343','#47abeb','#8f6cef','#46e367','#ec9c4b','#ed5798','#43cde5'];
 function $(id){return document.getElementById(id)}
 function fmt(n){return Number(n||0).toLocaleString()}
@@ -449,64 +465,88 @@ async function apiPostRetry(path,body={},tries=2){
   throw last;
 }
 async function load(tab=currentTab){
+  const seq=++loadSeq;
+  const reqTab=tab, scope=modelScope;
   status('加载中...','loading');
   document.body.classList.add('is-loading');
-  const cached=dataCache.get(tab);
-  const chatKey=modelCacheKey(tab,modelScope);
-  const allKey=modelCacheKey(tab,'all');
-  if(cached && modelStatsCache.has(chatKey) && modelStatsCache.has(allKey)){
+  const cached=dataCache.get(reqTab);
+  const curKey=modelCacheKey(reqTab,scope);
+  const allKey=modelCacheKey(reqTab,'all');
+  if(cached && Date.now()-(cached.ts||0)<CACHE_TTL && modelCacheFresh(reqTab,scope) && modelCacheFresh(reqTab,'all')){
+    if(seq!==loadSeq) return;
     rows=cached.rows; trendRows=cached.trendRows;
-    modelRows=modelStatsCache.get(chatKey)||[];
-    allModelRows=modelStatsCache.get(allKey)||[];
+    modelRows=modelStatsCache.get(curKey)||[];
+    allModelRows=scope==='all'?modelRows:(modelStatsCache.get(allKey)||[]);
     $('subtitle').textContent=cached.subtitle;
-    renderAll(); status('已切换','ok');
+    renderAll();
+    if(!limitsMode) status('已切换','ok');
     document.body.classList.remove('is-loading');
     return;
   }
   try{
+    const needCur=!modelCacheFresh(reqTab,scope);
+    const needAll=scope!=='all' && !modelCacheFresh(reqTab,'all');
     const [d,tr,mr,amr]=await Promise.all([
-      apiGetRetry('page/stats',{bucket_type:tab}),
-      apiGetRetry('page/trend',{bucket_type:tab}).catch(()=>({rows:[]})),
-      apiGetRetry('page/model_stats',{bucket_type:tab,scope:modelScope}).catch(()=>({rows:[]})),
-      apiGetRetry('page/model_stats',{bucket_type:tab,scope:'all'}).catch(()=>({rows:[]}))
+      apiGetRetry('page/stats',{bucket_type:reqTab}),
+      apiGetRetry('page/trend',{bucket_type:reqTab}).catch(()=>({rows:[]})),
+      needCur?apiGetRetry('page/model_stats',{bucket_type:reqTab,scope}).catch(()=>({rows:[]})):Promise.resolve(null),
+      needAll?apiGetRetry('page/model_stats',{bucket_type:reqTab,scope:'all'}).catch(()=>({rows:[]})):Promise.resolve(null)
     ]);
-    rows=(d.rows||[]).sort((a,b)=>(b.total_tokens||0)-(a.total_tokens||0)); trendRows=tr.rows||[]; modelRows=mr.rows||[]; allModelRows=amr.rows||[];
-    const subtitle=`${d.window_label||tabName(tab)} · 共 ${rows.length} 个会话`;
-    dataCache.set(tab,{rows,trendRows,subtitle});
-    modelStatsCache.set(chatKey,modelRows);
-    modelStatsCache.set(allKey,allModelRows);
+    if(seq!==loadSeq) return;
+    rows=(d.rows||[]).sort((a,b)=>(b.total_tokens||0)-(a.total_tokens||0));
+    trendRows=tr.rows||[];
+    if(mr){ modelRows=mr.rows||[]; setModelCache(reqTab,scope,modelRows); }
+    else { modelRows=modelStatsCache.get(curKey)||[]; }
+    if(scope==='all'){ allModelRows=modelRows; setModelCache(reqTab,'all',modelRows); }
+    else if(amr){ allModelRows=amr.rows||[]; setModelCache(reqTab,'all',allModelRows); }
+    else { allModelRows=modelStatsCache.get(allKey)||[]; }
+    const subtitle=`${d.window_label||tabName(reqTab)} · 共 ${rows.length} 个会话`;
+    dataCache.set(reqTab,{rows,trendRows,subtitle,ts:Date.now()});
     $('subtitle').textContent=subtitle;
-    renderAll(); status('已加载','ok');
-  }catch(e){status('加载失败: '+(e&&e.message?e.message:e),'err')}
-  finally{document.body.classList.remove('is-loading')}
+    lastStatsLoadedAt=Date.now();
+    _tableLimit=TABLE_PAGE;
+    renderAll();
+    if(!limitsMode) status('已加载','ok');
+  }catch(e){
+    if(seq===loadSeq && !limitsMode) status('加载失败: '+(e&&e.message?e.message:e),'err');
+  }
+  finally{ if(seq===loadSeq) document.body.classList.remove('is-loading'); }
 }
 async function loadModelStats({force=false}={}){
-  const key=modelCacheKey(currentTab,modelScope);
-  if(!force && modelStatsCache.has(key)){
+  const seq=++modelLoadSeq;
+  const startLoadSeq=loadSeq, tab=currentTab, scope=modelScope;
+  const key=modelCacheKey(tab,scope);
+  if(!force && modelCacheFresh(tab,scope)){
+    if(startLoadSeq!==loadSeq || seq!==modelLoadSeq) return;
     modelRows=modelStatsCache.get(key)||[];
-    if(modelScope==='all'){allModelRows=modelRows}
+    if(scope==='all'){allModelRows=modelRows}
     renderModelDonut();
     status('已切换','ok');
     return;
   }
   status('加载模型...','loading');
   try{
-    const mr=await apiGetRetry('page/model_stats',{bucket_type:currentTab,scope:modelScope}).catch(()=>({rows:[]}));
+    const mr=await apiGetRetry('page/model_stats',{bucket_type:tab,scope}).catch(()=>({rows:[]}));
+    if(seq!==modelLoadSeq || startLoadSeq!==loadSeq) return;
     modelRows=mr.rows||[];
-    modelStatsCache.set(key,modelRows);
-    if(modelScope==='all'){allModelRows=modelRows}
+    setModelCache(tab,scope,modelRows);
+    if(scope==='all'){allModelRows=modelRows}
     renderModelDonut();
     status('已加载','ok');
-  }catch(e){status('模型加载失败: '+(e&&e.message?e.message:e),'err')}
+  }catch(e){
+    if(seq===modelLoadSeq && startLoadSeq===loadSeq) status('模型加载失败: '+(e&&e.message?e.message:e),'err');
+  }
 }
 function renderAll(){renderCards();renderTopBars();renderDonut();renderModelDonut();renderTrend();renderTable()}
 
+function cancelCardAnims(){ _cardRafs.forEach(id=>cancelAnimationFrame(id)); _cardRafs=[]; }
 function renderCards(){
   const totalRounds=sum(rows,'round_count');
   const platforms=new Set(rows.map(r=>r.platform_id)).size;
   const modelSource=(allModelRows&&allModelRows.length)?allModelRows:modelRows;
   const tokenModelSource=modelSource.filter(r=>Number(r.total_tokens||0)>0);
   const allModelCalls=sum(tokenModelSource,'call_count'), totalTok=sum(modelSource,'total_tokens'), input=sum(modelSource,'input_tokens'), output=sum(modelSource,'output_tokens');
+  cancelCardAnims();
   const oldVals=new Map();
   document.querySelectorAll('#summary .card').forEach(c=>{
     const labEl=c.querySelector('.lab'), valEl=c.querySelector('.val[data-count]');
@@ -519,6 +559,7 @@ function renderCards(){
   zeroRollOnce=false;
 }
 function animateCardCounts(oldVals){
+  cancelCardAnims();
   document.querySelectorAll('#summary .card').forEach((card,idx)=>{
     const el=card.querySelector('.val[data-count]'), labEl=card.querySelector('.lab');
     if(!el)return;
@@ -530,33 +571,19 @@ function animateCardCounts(oldVals){
       const p=Math.min(1,Math.max(0,(t-t0)/dur));
       const e=1-Math.pow(1-p,3);
       const v=Math.round(start+(target-start)*e);
-      el.dataset.count=String(v);
       el.textContent=useFmt?fmt(v):String(v);
-      if(p<1)requestAnimationFrame(step);else{el.dataset.count=String(target);el.textContent=useFmt?fmt(target):String(target);}
+      if(p<1){ _cardRafs.push(requestAnimationFrame(step)); }
+      else { el.dataset.count=String(target); el.textContent=useFmt?fmt(target):String(target); }
     }
-    requestAnimationFrame(step);
+    _cardRafs.push(requestAnimationFrame(step));
   })
 }
 function renderTopBars(){
   const metric=topMetric==='round_count'?'round_count':'total_tokens';
   const metricLabel=metric==='round_count'?'轮':'Token';
-  const top=rows.slice().sort((a,b)=>Number(b[metric]||0)-Number(a[metric]||0)).slice(0,9), max=Math.max(1,...top.map(r=>r[metric]||0));
+  const top=rows.slice().sort((a,b)=>Number(b[metric]||0)-Number(a[metric]||0)).slice(0,10), max=Math.max(1,...top.map(r=>r[metric]||0));
   $('topHint').textContent=`按 ${metricLabel} 排序 · 前 10`;
   $('topBars').innerHTML=top.length?`<div class="bars">${top.map((r,i)=>`<div class="bar-row"><div class="sid-cell"><div class="sid" tabindex="0">${esc(r.session_id)}</div></div><div class="track"><div class="fill" style="width:${Math.max(2,(r[metric]||0)/max*100)}%;animation-delay:${0.04+i*0.035}s"></div></div><div class="num">${fmt(r[metric])} ${metricLabel}</div></div>`).join('')}</div>`:'<div class="empty">暂无数据</div>'
-}
-function donutCSS(entries,total,colors){
-  const valid=entries.map(e=>[e[0],Number(e[1]||0)]).filter(e=>e[1]>0);
-  if(!valid.length) return 'conic-gradient(var(--primary) 0deg 360deg)';
-  let deg=0;
-  const parts=[];
-  valid.forEach((e,i)=>{
-    const next=deg+(e[1]/Math.max(1,total))*360;
-    const color=colors[i%colors.length];
-    parts.push(`${color} ${deg.toFixed(3)}deg ${next.toFixed(3)}deg`);
-    deg=next;
-  });
-  if(deg<360) parts.push(`${colors[(valid.length-1)%colors.length]} ${deg.toFixed(3)}deg 360deg`);
-  return `conic-gradient(${parts.join(',')})`;
 }
 function donutRoundSVG(entries,total,colors){
   // 直线空白间隙版：保留色块之间的白色缝隙，但彻底取消圆角。
@@ -590,12 +617,12 @@ function donutRoundSVG(entries,total,colors){
   let angle=-Math.PI/2;
   valid.forEach((e,i)=>{
     const span=e[1]/totalValue*Math.PI*2;
-    parts.push({i:(e[4]!=null?e[4]:i),a0:angle,a1:angle+span,span,arc:span*R_mid,color:e[3]||colors[i%colors.length]});
+    parts.push({i:(e[4]!=null?e[4]:i),pos:i,a0:angle,a1:angle+span,span,arc:span*R_mid,color:e[3]||colors[i%colors.length]});
     angle+=span;
   });
 
   const sectors=parts.map((part)=>{
-    const {a0,a1,span,color,i}=part;
+    const {a0,a1,span,color,i,pos}=part;
     const [x1,y1]=toXY(R_out,a0);
     const [x2,y2]=toXY(R_out,a1);
     const [x3,y3]=toXY(R_in,a1);
@@ -605,7 +632,7 @@ function donutRoundSVG(entries,total,colors){
             `A ${R_out} ${R_out} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} `+
             `L ${x3.toFixed(2)} ${y3.toFixed(2)} `+
             `A ${R_in} ${R_in} 0 ${large} 0 ${x4.toFixed(2)} ${y4.toFixed(2)} Z`;
-    return `<path class="donut-arc" data-i="${i}" d="${d}" fill="${color}" style="animation-delay:${0.12+i*0.10}s"/>`;
+    return `<path class="donut-arc" data-i="${i}" d="${d}" fill="${color}" style="animation-delay:${0.12+(pos!=null?pos:i)*0.10}s"/>`;
   }).join('');
 
   const gapForBoundary=(left,right)=>{
@@ -642,151 +669,6 @@ function donutRoundSVG(entries,total,colors){
 
   return `<svg class="donut-svg" viewBox="0 0 ${size} ${size}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet"><defs><mask id="${maskId}"><rect x="0" y="0" width="${size}" height="${size}" fill="black"/><circle class="donut-reveal-stroke" cx="${cx}" cy="${cy}" r="${R_mid}" fill="none" stroke="white" stroke-width="${revealStroke}" transform="rotate(-90 ${cx} ${cy})" style="--donut-circ:${revealCirc}"/>${cuts}</mask></defs><g mask="url(#${maskId})">${sectors}</g></svg>`;
 }
-function donutSVG(entries,total,colors){
-  const size=210,cx=105,cy=105;
-  const R_out = 90;
-  const R_in = 60;
-  const targetGap = 6; // 6px 缝隙
-  const valid=entries.map(e=>[e[0],Number(e[1]||0)]).filter(e=>e[1]>0);
-  const paths=[];
-  const toXY=(r,a)=>[cx+r*Math.cos(a),cy+r*Math.sin(a)];
-
-  // 求解 r：已知 R_out、R_in，给定 cap_ang_half (phi 收缩量，弧度)，
-  // 求内接于内圆 r_in、外切于外圆 r_out 的最大圆角半径 r
-  // 迭代求 r：
-  function solveR(cap_ang_half, R_out, R_in){
-    if(cap_ang_half <= 0.001) return 0;
-    let r = 0.5;
-    for(let i=0; i<20; i++){
-      const maxR = Math.min(R_out/2 - 0.5, R_in/2 - 0.5);
-      if(r > maxR) r = maxR;
-      if(r < 0.1) r = 0.1;
-      const sinOut = r / (R_out - r);
-      const sinIn = r / (R_in + r);
-      if(sinOut >= 1 || sinIn >= 1){
-        r = maxR;
-        continue;
-      }
-      const daOut = Math.asin(sinOut);
-      const daIn = Math.asin(sinIn);
-      const total = daOut + daIn;
-      if(Math.abs(total - cap_ang_half) < 0.001) return r;
-      r = r * (cap_ang_half / Math.max(0.0001, total));
-      if(r < 0) r = 0.1;
-    }
-    return r;
-  }
-
-  if(valid.length===1){
-    const d = `M ${cx} ${(cy - R_out).toFixed(2)} ` +
-              `A ${R_out} ${R_out} 0 1 1 ${cx} ${(cy + R_out).toFixed(2)} ` +
-              `A ${R_out} ${R_out} 0 1 1 ${cx} ${(cy - R_out).toFixed(2)} ` +
-              `M ${cx} ${(cy - R_in).toFixed(2)} ` +
-              `A ${R_in} ${R_in} 0 1 0 ${cx} ${(cy + R_in).toFixed(2)} ` +
-              `A ${R_in} ${R_in} 0 1 0 ${cx} ${(cy - R_in).toFixed(2)} Z`;
-    paths.push(`<path class="donut-arc" data-i="0" d="${d}" fill="${colors[0]}"/>`);
-    return `<svg class="donut-svg" viewBox="0 0 ${size} ${size}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">${paths.join('')}</svg>`;
-  }
-  let angle=-Math.PI/2;
-    valid.forEach((e,i)=>{
-      const span=(e[1]/total)*Math.PI*2;
-      const color = colors[i%colors.length];
-      
-      // 目标缝隙在中心线处
-      // 缝隙总角度 = theta_g = targetGap / R_m (其中 R_m 是中线)
-      // 缝隙两侧各占一半 theta_g / 2
-      // 分块可用角 = span - theta_g
-      // 两端各 cap_ang_half = (span - theta_g) / 2
-      // 使用 solveR 求解精确的圆角半径 r
-      const theta_g = targetGap / ((R_out + R_in) / 2);
-      const cap_ang_half = Math.max(0, (span - theta_g) / 2);
-      
-      const r = solveR(cap_ang_half, R_out, R_in);
-      
-      // 计算内外圈角度偏移
-      let daOut = 0, daIn = 0;
-      if(r > 0.01){
-        daOut = Math.asin(Math.min(1, r / (R_out - r)));
-        daIn = Math.asin(Math.min(1, r / (R_in + r)));
-      }
-      
-      // 应用几何收缩
-      // 外圈角度 phi_0..phi_1，偏移 daOut
-      // 内圈角度 phi_0..phi_1，偏移 daIn
-      // 圆心 r 半径的圆角中心角度 = phi + daOut (外) 或 phi - daIn (内)
-      // 简单起见：圆角中心位于 phi_0 + daOut，phi_1 - daOut (外圈用 daOut 更准确)
-      // 实际上圆角中心在 (R_out, phi + daOut) 处近似
-      
-      const phi0 = angle + theta_g / 2;
-      const phi1 = angle + span - theta_g / 2;
-      
-      if(span < theta_g){
-        // span 太小，连缝隙都塞不下，那就画一个小的弧形楔子（不带圆角，0 描边）
-        // 用 r=0 即可
-        const a0_out_w = phi0;
-        const a1_out_w = phi1;
-        const a1_in_w = phi1;
-        const a0_in_w = phi0;
-        const [wx1, wy1] = toXY(R_out, a0_out_w);
-        const [wx2, wy2] = toXY(R_out, a1_out_w);
-        const [wx3, wy3] = toXY(R_in, a1_in_w);
-        const [wx4, wy4] = toXY(R_in, a0_in_w);
-        const wd = `M ${wx1.toFixed(2)} ${wy1.toFixed(2)} ` +
-                  `A ${R_out.toFixed(2)} ${R_out.toFixed(2)} 0 0 1 ${wx2.toFixed(2)} ${wy2.toFixed(2)} ` +
-                  `L ${wx3.toFixed(2)} ${wy3.toFixed(2)} ` +
-                  `A ${R_in.toFixed(2)} ${R_in.toFixed(2)} 0 0 0 ${wx4.toFixed(2)} ${wy4.toFixed(2)} Z`;
-        paths.push(`<path class="donut-arc" data-i="${i}" d="${wd}" fill="${color}" style="animation-delay:${0.12+i*0.10}s"/>`);
-      } else {
-        // 圆角连接点
-        // 外圈入点
-        const a0_out = phi0 + daOut;
-        const a1_out = phi1 - daOut;
-        // 内圈出点
-        const a1_in = phi1 - daIn;
-        const a0_in = phi0 + daIn;
-        
-        // 计算连接线终点 (直线段)
-        // 外圈出点
-        const [x1, y1] = toXY(R_out, a0_out);
-        const [x2, y2] = toXY(R_out, a1_out);
-        // 内圈入点
-        const [x3, y3] = toXY(R_in, a1_in);
-        const [x4, y4] = toXY(R_in, a0_in);
-        
-        // 圆角中心
-        // 圆角中心在 (R_out - r, a) 附近? 
-        // 实际是：外圈到内圈的连接是斜线，圆角是斜线和圆弧的过渡
-        // 圆角中心 (R_out - r, phi) 和 (R_in + r, phi) 不是圆心，因为内外圈半径不同
-        // 正确的圆角中心：连接斜线两端 (R_out, phi + daOut) 和 (R_in, phi + daIn)，
-        // 与外圆相切、与内圆相切的圆。
-        // 切点处径向方向是 (cos(phi+daOut), sin(phi+daOut)) 和 (cos(phi+daIn), sin(phi+daIn))
-        // 圆心 = 切点 + r * 径向方向
-        const c1 = [x1 + r * Math.cos(a0_out), y1 + r * Math.sin(a0_out)];
-        const c2 = [x2 + r * Math.cos(a1_out), y2 + r * Math.sin(a1_out)];
-        const c3 = [x3 - r * Math.cos(a1_in), y3 - r * Math.sin(a1_in)];
-        const c4 = [x4 - r * Math.cos(a0_in), y4 - r * Math.sin(a0_in)];
-        
-        const large_arc_out = (a1_out - a0_out) > Math.PI ? 1 : 0;
-        const large_arc_in = (a1_in - a0_in) > Math.PI ? 1 : 0;
-        
-        // 路径: 外圆弧 -> 直线到内圈出点 -> 内圆弧(反向) -> 直线到外圈入点 -> 圆角回到起点
-        // 但我们想要圆角连接，所以是：
-        // 外圆弧 (phi0+daOut -> phi1-daOut) -> 圆角到内圈出点 (phi1-daIn) -> 内圆弧反向 -> 圆角到外圈入点
-        const sweepOut = 1; // 顺时针
-        const sweepIn = 0; // 逆时针
-        // 圆角的扫掠方向：从外到内，是顺时针(1)；从内到外，也是顺时针(1)
-        const d = `M ${x1.toFixed(2)} ${y1.toFixed(2)} ` +
-                  `A ${R_out.toFixed(2)} ${R_out.toFixed(2)} 0 ${large_arc_out} ${sweepOut} ${x2.toFixed(2)} ${y2.toFixed(2)} ` +
-                  `A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${x3.toFixed(2)} ${y3.toFixed(2)} ` +
-                  `A ${R_in.toFixed(2)} ${R_in.toFixed(2)} 0 ${large_arc_in} ${sweepIn} ${x4.toFixed(2)} ${y4.toFixed(2)} ` +
-                  `A ${r.toFixed(2)} ${r.toFixed(2)} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
-        
-        paths.push(`<path class="donut-arc" d="${d}" fill="${color}" style="animation-delay:${0.12+i*0.10}s"/>`);
-      }
-      angle+=span;
-    });
-  return `<svg class="donut-svg" viewBox="0 0 ${size} ${size}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">${paths.join('')}</svg>`;
-}
 function renderDonut(){
   if(!rows.length){$('platformDonut').innerHTML='<div class="empty">暂无数据</div>';return}
   const metric=platformMetric==='round_count'?'round_count':'total_tokens';
@@ -803,17 +685,27 @@ function renderDonut(){
     d.session_count+=1;
   });
   const allEntries=Object.entries(map).sort((a,b)=>b[1]-a[1]);
-  const entries=allEntries.slice(0,2);
-  const total=Math.max(1,entries.reduce((s,x)=>s+x[1],0));
+  const topEntries=allEntries.slice(0,2);
+  const tail=allEntries.slice(2);
+  const rest=tail.reduce((s,x)=>s+Number(x[1]||0),0);
+  const entries=topEntries.map(([k,v],i)=>[k,Number(v||0),null,colors[i%colors.length],i]);
+  if(rest>0){
+    const others=tail.map(([name,value])=>({name,value:Number(value||0)})).sort((a,b)=>b.value-a.value);
+    entries.push(['其他',rest,{__others:others},colors[entries.length%colors.length],entries.length]);
+  }
+  const total=Math.max(1,entries.reduce((s,x)=>s+Number(x[1]||0),0));
   const [mainPlatform,mainValue]=entries[0]||['-',0];
   const mainDetail=detail[mainPlatform]||{round_count:0,total_tokens:0,session_count:0};
-  const share=(mainValue/total*100).toFixed(1);
-  const hiddenPlatforms=Math.max(0,allEntries.length-entries.length);
-  const summaryTip=allEntries.length===1
-    ? `当前周期仅检测到 ${esc(mainPlatform)} 平台数据。`
-    : `当前仅展示前 ${entries.length} 个平台${hiddenPlatforms?`，已隐藏 ${hiddenPlatforms} 个平台`:''}。主力平台 ${esc(mainPlatform)} 占当前展示 ${share}% 的${metricLabel}。`;
-  const svg=donutRoundSVG(entries,total,colors);
-  $('platformDonut').innerHTML=`<div class="donut-wrap"><div class="donut donut-svg-wrap">${svg}</div><div class="legend">${entries.map(([k,v],i)=>`<div class="legend-item" data-i="${i}" style="animation-delay:${0.08+i*0.035}s"><span class="dot" style="background:${colors[i%colors.length]}"></span><span style="flex:1">${esc(k)}</span><b>${fmt(v)} ${metricLabel}</b><span>${(v/total*100).toFixed(1)}%</span></div>`).join('')}<div class="platform-summary"><div class="headline"><div><div class="label">主力平台</div><div class="main" title="${esc(mainPlatform)}">${esc(mainPlatform)}</div></div><div class="share">${share}%</div></div><div class="stats"><div class="stat"><span>${metricLabel}</span><b>${fmt(mainDetail[metric])}</b></div><div class="stat"><span>${otherLabel}</span><b>${fmt(mainDetail[otherMetric])}</b></div></div><div class="tip">${summaryTip} · 覆盖 ${fmt(mainDetail.session_count)} 个会话。</div></div></div></div>`
+  const share=(Number(mainValue||0)/total*100).toFixed(1);
+  const summaryTip=`主力平台 ${esc(mainPlatform)} 占全部 ${share}% 的${metricLabel}。`;
+  const svgEntries=entries.slice().sort((a,b)=>Number(b[1]||0)-Number(a[1]||0));
+  const svg=donutRoundSVG(svgEntries,total,colors);
+  $('platformDonut').innerHTML=`<div class="donut-wrap"><div class="donut donut-svg-wrap">${svg}</div><div class="legend"><div class="legend-list platform-legend">${entries.map(([k,v,r,color],i)=>{
+    const others=r&&r.__others?r.__others:null;
+    const othersAttr=others?` data-others='${esc(JSON.stringify({items:others,metric:metricLabel}))}'`:"";
+    return `<div class="legend-item${others?' has-others':''}" data-i="${i}" tabindex="0" style="animation-delay:${0.08+i*0.035}s"${othersAttr}><span class="dot" style="background:${color}"></span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(k)}">${esc(k)}${others?` <span class="others-hint" title="悬停查看被折叠的平台">▾</span>`:''}</span><b>${fmt(v)} ${metricLabel}</b><span>${(v/total*100).toFixed(1)}%</span></div>`;
+  }).join('')}</div><div class="platform-summary"><div class="headline"><div><div class="label">主力平台</div><div class="main" title="${esc(mainPlatform)}">${esc(mainPlatform)}</div></div><div class="share">${share}%</div></div><div class="stats"><div class="stat"><span>${metricLabel}</span><b>${fmt(mainDetail[metric])}</b></div><div class="stat"><span>${otherLabel}</span><b>${fmt(mainDetail[otherMetric])}</b></div></div><div class="tip">${summaryTip} · 覆盖 ${fmt(mainDetail.session_count)} 个会话。</div></div></div></div>`;
+  bindOthersHover();
 }
 function renderModelDonut(){
   const metric=modelMetric==='call_count'?'call_count':'total_tokens';
@@ -847,7 +739,7 @@ function renderModelDonut(){
   $('modelDonut').innerHTML=`<div class="donut-wrap"><div class="donut donut-svg-wrap">${svg}${entries.length===1?'<div class="donut-center-label" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted);pointer-events:none;z-index:1">100%</div>':''}</div><div class="legend">${entries.map(([k,v,r,color],i)=>{
     const others=r&&r.__others?r.__others:null;
     const othersAttr=others?` data-others='${esc(JSON.stringify({items:others,metric:metricLabel}))}'`:"";
-    return `<div class="legend-item${others?' has-others':''}" data-i="${i}" style="animation-delay:${0.08+i*0.035}s"${othersAttr}><span class="dot" style="background:${color}"></span><span style="flex:1" title="${esc(k)}">${esc(k)}${others?` <span class="others-hint" title="悬停查看被折叠的模型">▾</span>`:''}</span><b>${fmt(v)} ${metricLabel}</b><span>${(v/total*100).toFixed(1)}%</span></div>`
+    return `<div class="legend-item${others?' has-others':''}" data-i="${i}" tabindex="0" style="animation-delay:${0.08+i*0.035}s"${othersAttr}><span class="dot" style="background:${color}"></span><span style="flex:1" title="${esc(k)}">${esc(k)}${others?` <span class="others-hint" title="悬停查看被折叠的模型">▾</span>`:''}</span><b>${fmt(v)} ${metricLabel}</b><span>${(v/total*100).toFixed(1)}%</span></div>`
   }).join('')}</div></div>`;
   bindOthersHover();
 }
@@ -939,7 +831,7 @@ function renderTrend(){
       ${data.map((r,i)=>i%xLabelEvery===0||i===data.length-1?`<text x="${pts[i][0]}" y="${H-12}" text-anchor="middle">${esc(r.bucket_key)}</text>`:'').join('')}
     </g>
     <g>
-      ${pts.map((p,i)=>`<circle class="trend-hit" cx="${p[0]}" cy="${p[1]}" r="14" fill="transparent" data-i="${i}"></circle><circle class="trend-dot" cx="${p[0]}" cy="${p[1]}" r="3" fill="var(--surface)" stroke="var(--primary)" stroke-width="2" style="animation-delay:${0.28+i*0.018}s"></circle>`).join('')}
+      ${pts.map((p,i)=>`<circle class="trend-hit" cx="${p[0]}" cy="${p[1]}" r="14" fill="transparent" data-i="${i}" tabindex="0" aria-label="${esc(data[i].bucket_key)}：${fmt(values[i])} ${metricUnit}"></circle><circle class="trend-dot" cx="${p[0]}" cy="${p[1]}" r="3" fill="var(--surface)" stroke="var(--primary)" stroke-width="2" style="animation-delay:${0.28+i*0.018}s"></circle>`).join('')}
     </g>
     <g>
       ${peakIsLast?'':`<circle class="trend-mark" cx="${pts[peakIdx][0]}" cy="${pts[peakIdx][1]}" r="5" fill="var(--primary)" opacity=".95"/>
@@ -953,15 +845,22 @@ function renderTrend(){
 
   const wrap=$('trend').querySelector('.trend-wrap');
   const tip=$('trendTip');
+  const hideTip=()=>{tip.style.opacity='0'};
+  const showTip=hit=>{
+    const i=Number(hit.dataset.i), r=data[i], p=pts[i];
+    if(!r) return;
+    tip.innerHTML=`<b>${esc(r.bucket_key)}</b><br>${fmt(r[metric])} ${metricUnit}${metric==='total_tokens'?` · ${fmt(r.round_count)} 轮`:` · ${fmt(r.total_tokens)} Token`}`;
+    tip.style.left=(p[0]/W*100)+'%';
+    tip.style.top=(p[1]/H*100)+'%';
+    tip.style.opacity='1';
+  };
   wrap.querySelectorAll('.trend-hit').forEach(hit=>{
-    hit.addEventListener('mousemove',e=>{
-      const i=Number(hit.dataset.i), r=data[i], p=pts[i];
-      tip.innerHTML=`<b>${esc(r.bucket_key)}</b><br>${fmt(r[metric])} ${metricUnit}${metric==='total_tokens'?` · ${fmt(r.round_count)} 轮`:` · ${fmt(r.total_tokens)} Token`}`;
-      tip.style.left=(p[0]/W*100)+'%';
-      tip.style.top=(p[1]/H*100)+'%';
-      tip.style.opacity='1';
-    });
-    hit.addEventListener('mouseleave',()=>{tip.style.opacity='0'});
+    hit.addEventListener('mouseenter',()=>showTip(hit));
+    hit.addEventListener('mousemove',()=>showTip(hit));
+    hit.addEventListener('mouseleave',hideTip);
+    hit.addEventListener('focus',()=>showTip(hit));
+    hit.addEventListener('blur',hideTip);
+    hit.addEventListener('click',e=>{ e.stopPropagation(); showTip(hit); });
   });
 }
 function filtered(){const q=query.trim().toLowerCase();return q?rows.filter(r=>String(r.platform_id).toLowerCase().includes(q)||String(r.session_id).toLowerCase().includes(q)):rows}
@@ -993,7 +892,7 @@ function ensureOthersPop(){
   return el;
 }
 function bindOthersHover(){
-  const els=document.querySelectorAll('#modelDonut .legend-item.has-others');
+  const els=document.querySelectorAll('.legend-item.has-others');
   els.forEach(item=>{
     let timer=null;
     const show=()=>{
@@ -1029,23 +928,37 @@ function bindOthersHover(){
     item.onmouseleave=()=>{ timer=setTimeout(hide,80); };
     item.onfocus=show;
     item.onblur=hide;
+    item.onclick=(e)=>{ e.stopPropagation(); show(); };
     item.setAttribute('tabindex','0');
   });
 }
+document.addEventListener('click',e=>{
+  if(_othersPop && _othersPop.style.display!=='none' && !(e.target&&e.target.closest&&e.target.closest('.legend-item.has-others'))){ _othersPop.style.display='none'; }
+});
 function renderTable(opts){
   opts=opts||{};
   const data=sortedTableRows();
+  _tableData=data;
   updateTableSortButtons();
-  $('tableHint').textContent=`${data.length} 条 · 按 ${tableSortLabel()} ${tableSortDir==='asc'?'升序':'降序'} · 最多显示 10 条，滚动查看更多`;
   const tableEl=$('table');
-  const oldTbody=tableEl.querySelector('tbody');
+  const wrap=tableEl.closest('.table-wrap');
+  const shown=Math.min(_tableLimit,data.length);
+  $('tableHint').textContent=`${data.length} 条 · 按 ${tableSortLabel()} ${tableSortDir==='asc'?'升序':'降序'} · 已渲染 ${shown} 条${data.length>shown?'，滚动加载更多':''}`;
+  let tbody=tableEl.querySelector('tbody');
   const oldPos=new Map();
-  const doFlip=!REDUCED&&!!opts.flip&&oldTbody;
-  if(doFlip)oldTbody.querySelectorAll('tr[data-key]').forEach(tr=>oldPos.set(tr.dataset.key,tr.getBoundingClientRect().top));
+  const doFlip=!REDUCED&&!!opts.flip&&!!tbody;
+  if(doFlip)tbody.querySelectorAll('tr[data-key]').forEach(tr=>oldPos.set(tr.dataset.key,tr.getBoundingClientRect().top));
+  if(!tableEl.querySelector('thead')){
+    tableEl.innerHTML='<thead><tr><th>平台</th><th>会话 ID</th><th>轮数</th><th>用户消息</th><th>Bot 消息</th><th>输入 Token</th><th>输出 Token</th><th>总 Token</th></tr></thead><tbody></tbody>';
+    tbody=tableEl.querySelector('tbody');
+  }
   const rowAnim=i=>doFlip?'animation:none':`animation-delay:${Math.min(i,10)*0.018}s`;
-  tableEl.innerHTML=`<thead><tr><th>平台</th><th>会话 ID</th><th>轮数</th><th>用户消息</th><th>Bot 消息</th><th>输入 Token</th><th>输出 Token</th><th>总 Token</th></tr></thead><tbody>${data.map((r,i)=>`<tr data-key="${esc(r.platform_id)}|${esc(r.session_id)}" style="${rowAnim(i)}"><td>${esc(r.platform_id)}</td><td title="${esc(r.session_id)}">${esc(r.session_id)}</td><td>${fmt(r.round_count)}</td><td>${fmt(r.user_message_count)}</td><td>${fmt(r.bot_message_count)}</td><td>${fmt(r.input_tokens)}</td><td>${fmt(r.output_tokens)}</td><td><b>${fmt(r.total_tokens)}</b></td></tr>`).join('')||`<tr><td colspan="8"><div class="empty">没有匹配的数据</div></td></tr>`}</tbody>`
+  const page=data.slice(0,shown);
+  const rowsHtml=page.map((r,i)=>`<tr data-key="${esc(r.platform_id)}|${esc(r.session_id)}" style="${rowAnim(i)}"><td>${esc(r.platform_id)}</td><td title="${esc(r.session_id)}">${esc(r.session_id)}</td><td>${fmt(r.round_count)}</td><td>${fmt(r.user_message_count)}</td><td>${fmt(r.bot_message_count)}</td><td>${fmt(r.input_tokens)}</td><td>${fmt(r.output_tokens)}</td><td><b>${fmt(r.total_tokens)}</b></td></tr>`).join('');
+  const moreHtml=data.length>shown?`<tr class="table-more"><td colspan="8" style="text-align:center;color:var(--muted);font-size:12px">向下滚动加载更多（已渲染 ${shown} / ${data.length} 条）</td></tr>`:'';
+  tbody.innerHTML=rowsHtml?rowsHtml+moreHtml:`<tr><td colspan="8"><div class="empty">没有匹配的数据</div></td></tr>`;
   if(doFlip){
-    tableEl.querySelectorAll('tbody tr[data-key]').forEach(tr=>{
+    tbody.querySelectorAll('tr[data-key]').forEach(tr=>{
       const o=oldPos.get(tr.dataset.key);
       if(o==null)return;
       const d=o-tr.getBoundingClientRect().top;
@@ -1055,19 +968,39 @@ function renderTable(opts){
       requestAnimationFrame(()=>{tr.style.transition='transform .32s cubic-bezier(.2,.8,.2,1)';tr.style.transform='';});
     });
   }
+  if(opts.keepScroll!=null && wrap) wrap.scrollTop=opts.keepScroll;
 }
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));b.classList.add('on');currentTab=b.dataset.t;load(currentTab)});
+const _mainTableWrap=$('table')?$('table').closest('.table-wrap'):null;
+if(_mainTableWrap) _mainTableWrap.addEventListener('scroll',()=>{
+  if(!_tableData.length || _tableLimit>=_tableData.length) return;
+  if(_mainTableWrap.scrollTop+_mainTableWrap.clientHeight>=_mainTableWrap.scrollHeight-80){
+    const st=_mainTableWrap.scrollTop;
+    _tableLimit+=TABLE_PAGE;
+    renderTable({keepScroll:st});
+  }
+});
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));b.classList.add('on');currentTab=b.dataset.t;_tableLimit=TABLE_PAGE;if(!limitsMode)load(currentTab)});
 document.querySelectorAll('#platformMetricSwitch button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#platformMetricSwitch button').forEach(x=>x.classList.remove('on'));b.classList.add('on');platformMetric=b.dataset.m;renderDonut()});
 document.querySelectorAll('#modelScopeSwitch button').forEach(b=>b.onclick=async()=>{document.querySelectorAll('#modelScopeSwitch button').forEach(x=>x.classList.remove('on'));b.classList.add('on');modelScope=b.dataset.s;await loadModelStats()});
 document.querySelectorAll('#modelMetricSwitch button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#modelMetricSwitch button').forEach(x=>x.classList.remove('on'));b.classList.add('on');modelMetric=b.dataset.m;renderModelDonut()});
 document.querySelectorAll('#topMetricSwitch button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#topMetricSwitch button').forEach(x=>x.classList.remove('on'));b.classList.add('on');topMetric=b.dataset.m;renderTopBars()});
 document.querySelectorAll('#trendMetricSwitch button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#trendMetricSwitch button').forEach(x=>x.classList.remove('on'));b.classList.add('on');trendMetric=b.dataset.m;renderTrend()});
-document.querySelectorAll('#tableSortSwitch button').forEach(b=>b.onclick=()=>{const m=b.dataset.sort;if(tableSortMetric===m){tableSortDir=tableSortDir==='desc'?'asc':'desc'}else{tableSortMetric=m;tableSortDir='desc'}renderTable({flip:true})});
-$('btn-refresh').onclick=()=>{dataCache.clear();modelStatsCache.clear();load(currentTab)}; $('search').oninput=e=>{query=e.target.value;renderTable({flip:true})};
+document.querySelectorAll('#tableSortSwitch button').forEach(b=>b.onclick=()=>{const m=b.dataset.sort;if(tableSortMetric===m){tableSortDir=tableSortDir==='desc'?'asc':'desc'}else{tableSortMetric=m;tableSortDir='desc'}_tableLimit=TABLE_PAGE;renderTable({flip:true})});
+$('btn-refresh').onclick=()=>{
+  if(limitsMode){loadLimits();return}
+  dataCache.clear();modelStatsCache.clear();modelCacheTs.clear();
+  load(currentTab);
+};
+$('search').setAttribute('aria-label','搜索平台或会话 ID');
+$('search').oninput=e=>{
+  query=e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer=setTimeout(()=>{_tableLimit=TABLE_PAGE;renderTable({flip:true});},140);
+};
 let confirm=false,timer=null;
 function cancelClearConfirm(){if(!confirm)return;confirm=false;clearTimeout(timer);const _b=$('btn-clear');if(_b)_b.textContent='清空数据';}
 document.addEventListener('click',function(e){if(e.target&&e.target.closest&&!e.target.closest('#btn-clear'))cancelClearConfirm();});
-$('btn-clear').onclick=async()=>{const btn=$('btn-clear'); if(!confirm){confirm=true;btn.textContent='再次点击确认清空';clearTimeout(timer);timer=setTimeout(cancelClearConfirm,5000);return} confirm=false;clearTimeout(timer);btn.disabled=true;btn.textContent='清空中...';status('正在清空...','loading');try{const r=await apiPostRetry('page/clear',{});status('已清空，游标 '+(r?.last_message_id??'当前末尾'),'ok');await load(currentTab)}catch(e){status('清空失败: '+(e?.message||e),'err')}finally{btn.disabled=false;btn.textContent='清空数据'}};
+$('btn-clear').onclick=async()=>{const btn=$('btn-clear'); if(!confirm){confirm=true;btn.textContent='再次点击确认清空';clearTimeout(timer);timer=setTimeout(cancelClearConfirm,5000);return} confirm=false;clearTimeout(timer);btn.disabled=true;btn.textContent='清空中...';status('正在清空...','loading');try{const r=await apiPostRetry('page/clear',{});status('已清空，游标 '+(r?.last_message_id??'当前末尾'),'ok');dataCache.clear();modelStatsCache.clear();modelCacheTs.clear();_tableLimit=TABLE_PAGE;await load(currentTab)}catch(e){status('清空失败: '+(e?.message||e),'err')}finally{btn.disabled=false;btn.textContent='清空数据'}};
 /* ===== 版本升级提示弹窗（首次/升级后展示一次，5秒强制等待后可关闭） ===== */
 /* 通过后端 API 存储已读状态，不受浏览器 iframe 沙箱限制 */
 try{(function(){
@@ -1125,19 +1058,27 @@ function setLimitsMode(on){
   $('pageTitle').textContent=on?'限制与告警仪表盘':'模型用量统计仪表盘';
   // 限制与告警按北京时间自然日统计（今日 00:00 起算），副标题不能沿用统计视图的滚动窗口标签
   if(on){$('subtitle').textContent='今日 · 共 0 个会话';loadLimits()}
-  else{zeroRollOnce=true;renderAll();const cd=dataCache.get(currentTab);$('subtitle').textContent=cd?cd.subtitle:''}
+  else{const cd=dataCache.get(currentTab);$('subtitle').textContent=cd?cd.subtitle:''}
 }
 async function loadLimits(){
+  const seq=++limitsLoadSeq;
   status('加载中...','loading');
   document.body.classList.add('is-loading');
   try{
     const r=await apiGetRetry('page/limits');
+    if(seq!==limitsLoadSeq) return;
     if(!r||!r.ok)throw new Error((r&&r.error)||'接口返回异常');
     limitsData=r;
+    _limitsLoadedAt=Date.now();
     renderLimits();
     status('已更新','ok');
-  }catch(e){status('加载失败','error');alert('限制配置加载失败: '+e.message)}
-  finally{document.body.classList.remove('is-loading')}
+  }catch(e){
+    if(seq!==limitsLoadSeq) return;
+    const msg=e&&e.message?e.message:e;
+    status('加载失败: '+msg,'err');
+    $('limitsTable').innerHTML=`<tbody><tr><td style="padding:20px;color:var(--muted)">限制配置加载失败：${esc(msg)}</td></tr></tbody>`;
+  }
+  finally{ if(seq===limitsLoadSeq) document.body.classList.remove('is-loading'); }
 }
 function renderLimits(){
   if(!limitsData)return;
@@ -1160,10 +1101,11 @@ function renderLimits(){
 }
 function renderLimitsTable(){
   if(!limitsData)return;
+  const all=limitsData.sessions||[];
   const q=($('limits-search').value||'').trim().toLowerCase();
-  const list=(limitsData.sessions||[]).map((s,i)=>({...s,__i:i})).filter(s=>!q||s.platform_id.toLowerCase().includes(q)||s.session_id.toLowerCase().includes(q));
-  $('limitsHint').textContent=`今日活跃会话 ${list.length} 个 · 今日为 0 点到 24 点。`;
-  if(!list.length){$('limitsTable').innerHTML='<tbody><tr><td style="padding:20px;color:var(--muted)">今日暂无活跃会话</td></tr></tbody>';return}
+  const list=all.map((s,i)=>({...s,__i:i})).filter(s=>!q||String(s.platform_id||'').toLowerCase().includes(q)||String(s.session_id||'').toLowerCase().includes(q));
+  $('limitsHint').textContent=`今日活跃会话 ${all.length} 个${q?`，匹配 ${list.length} 个`:''} · 今日为 0 点到 24 点。`;
+  if(!list.length){$('limitsTable').innerHTML=`<tbody><tr><td style="padding:20px;color:var(--muted)">${all.length?'没有匹配搜索条件的会话':'今日暂无活跃会话'}</td></tr></tbody>`;return}
   const head='<thead><tr><th>平台</th><th>会话 ID</th><th>今日Token</th><th>今日轮数</th><th>限制</th><th>限制值</th><th>告警</th><th>告警阈值</th><th>操作</th></tr></thead>';
   $('limitsTable').innerHTML=head+`<tbody>${list.map(limitsRowHtml).join('')}</tbody>`;
 }
@@ -1171,26 +1113,28 @@ function renderLimitsTable(){
 function limitsRowHtml(s){
   const c=s.custom||{}, e=s.effective;
   const dd=limitsData&&limitsData.defaults||{};
+  const hasCustom=!!(s.custom&&Object.keys(s.custom).length);
   // 总开关未开启时，对应部分置灰不可调（面板单独覆盖不生效，前端如实呈现）
   const limitDisabled=!dd.limit_enabled, alertDisabled=!dd.alert_enabled;
-  const sid=s.session_id.length>24?s.session_id.slice(0,24)+'…':s.session_id;
+  const sidFull=String(s.session_id||'');
+  const sid=sidFull.length>24?sidFull.slice(0,24)+'…':sidFull;
   const lvPh=c.limit_value==null?('默认 '+(e.limit_value>0?fmt(e.limit_value):'不限')):'';
   const avPh=c.alert_value==null?('默认 '+(e.alert_value>0?fmt(e.alert_value):'不告警')):'';
   return `<tr data-row="${s.__i}">
     <td>${esc(s.platform_id)}</td>
-    <td title="${esc(s.session_id)}">${esc(sid)}</td>
+    <td title="${esc(sidFull)}">${esc(sid)}</td>
     <td class="num" style="text-align:left">${fmt(s.today_tokens)}</td>
     <td class="num" style="text-align:left">${fmt(s.today_rounds)}</td>
-    <td${limitDisabled?' class="col-off"':''}><label class="sq-check"><input type="checkbox" data-row="${s.__i}" data-f="limit_enabled" ${e.limit_on?'checked':''}${limitDisabled?' disabled title="用量限制总开关未开启，需在插件配置中开启后生效"':''}><span class="box"></span></label></td>
-    <td${limitDisabled?' class="col-off"':''}><input class="input limits-input" data-row="${s.__i}" data-f="limit_value" type="number" min="0" placeholder="${lvPh}" value="${c.limit_value??''}"${limitDisabled?' disabled title="用量限制总开关未开启，需在插件配置中开启后生效"':''}/></td>
-    <td${alertDisabled?' class="col-off"':''}><label class="sq-check"><input type="checkbox" data-row="${s.__i}" data-f="alert_enabled" ${e.alert_on?'checked':''}${alertDisabled?' disabled title="用量告警总开关未开启，需在插件配置中开启后生效"':''}><span class="box"></span></label></td>
-    <td${alertDisabled?' class="col-off"':''}><input class="input limits-input" data-row="${s.__i}" data-f="alert_value" type="number" min="0" placeholder="${avPh}" value="${c.alert_value??''}"${alertDisabled?' disabled title="用量告警总开关未开启，需在插件配置中开启后生效"':''}/></td>
-    <td style="white-space:nowrap"><button class="btn" style="padding:5px 10px;font-size:12px" data-save="${s.__i}">保存</button>${c?` <button class="btn danger" style="padding:5px 10px;font-size:12px" data-reset="${s.__i}">恢复默认</button>`:''}</td>
+    <td${limitDisabled?' class="col-off"':''}><label class="sq-check"><input type="checkbox" data-row="${s.__i}" data-f="limit_enabled" aria-label="会话 ${esc(sidFull)} 启用用量限制" ${e.limit_on?'checked':''}${limitDisabled?' disabled title="用量限制总开关未开启，需在插件配置中开启后生效"':''}><span class="box"></span></label></td>
+    <td${limitDisabled?' class="col-off"':''}><input class="input limits-input" data-row="${s.__i}" data-f="limit_value" aria-label="会话 ${esc(sidFull)} 每日限制值" type="number" min="0" placeholder="${lvPh}" value="${c.limit_value??''}"${limitDisabled?' disabled title="用量限制总开关未开启，需在插件配置中开启后生效"':''}/></td>
+    <td${alertDisabled?' class="col-off"':''}><label class="sq-check"><input type="checkbox" data-row="${s.__i}" data-f="alert_enabled" aria-label="会话 ${esc(sidFull)} 启用用量告警" ${e.alert_on?'checked':''}${alertDisabled?' disabled title="用量告警总开关未开启，需在插件配置中开启后生效"':''}><span class="box"></span></label></td>
+    <td${alertDisabled?' class="col-off"':''}><input class="input limits-input" data-row="${s.__i}" data-f="alert_value" aria-label="会话 ${esc(sidFull)} 每日告警阈值" type="number" min="0" placeholder="${avPh}" value="${c.alert_value??''}"${alertDisabled?' disabled title="用量告警总开关未开启，需在插件配置中开启后生效"':''}/></td>
+    <td style="white-space:nowrap"><button class="btn" style="padding:5px 10px;font-size:12px" data-save="${s.__i}">保存</button>${hasCustom?` <button class="btn danger" style="padding:5px 10px;font-size:12px" data-reset="${s.__i}">恢复默认</button>`:''}</td>
   </tr>`;
 }
 $('btn-limits').addEventListener('click',()=>setLimitsMode(!limitsMode));
-$('limits-search').addEventListener('input',renderLimitsTable);
-$('btn-refresh').addEventListener('click',()=>{if(limitsMode)loadLimits()});
+$('limits-search').setAttribute('aria-label','搜索平台或会话 ID');
+$('limits-search').addEventListener('input',()=>{clearTimeout(limitsSearchTimer);limitsSearchTimer=setTimeout(renderLimitsTable,120)});
 $('limitsTable').addEventListener('change',ev=>{
   const el=ev.target;
   if(el.dataset&&el.dataset.f)el.dataset.touched='1';
@@ -1198,9 +1142,13 @@ $('limitsTable').addEventListener('change',ev=>{
 $('limitsTable').addEventListener('click',async ev=>{
   const saveBtn=ev.target.closest('[data-save]'), resetBtn=ev.target.closest('[data-reset]');
   if(!saveBtn&&!resetBtn)return;
+  const btn=saveBtn||resetBtn;
+  if(btn.disabled)return;
   const i=+(saveBtn?saveBtn.dataset.save:resetBtn.dataset.reset);
   const s=(limitsData&&limitsData.sessions[i])||null;
   if(!s)return;
+  const btnText=btn.textContent;
+  btn.disabled=true; btn.textContent=resetBtn?'恢复中…':'保存中…';
   const payload={platform_id:s.platform_id,session_id:s.session_id};
   if(resetBtn){
     Object.assign(payload,{limit_enabled:null,limit_value:null,alert_enabled:null,alert_value:null});
@@ -1246,25 +1194,81 @@ $('limitsTable').addEventListener('click',async ev=>{
       }
     }
     status('已保存','ok');
-  }catch(e){alert('保存失败: '+e.message)}
+  }catch(e){
+    btn.disabled=false; btn.textContent=btnText;
+    status('保存失败: '+(e&&e.message?e.message:e),'err');
+  }
 });
 
-/* ===== 圆环 hover 联动：色块 ↔ 图例互相高亮 ===== */
+/* ===== 圆环 hover / 点击 / 键盘聚焦联动：色块 ↔ 图例互相高亮 ===== */
 function clearDonutHL(box){box.querySelectorAll('path.donut-arc.dim').forEach(x=>x.classList.remove('dim'));box.querySelectorAll('.legend-item.hl').forEach(x=>x.classList.remove('hl'))}
+let _hlBox=null;
+function applyDonutHL(box,target){
+  if(!box||!target||!target.closest) return;
+  if(_hlBox&&_hlBox!==box) clearDonutHL(_hlBox);
+  _hlBox=box;
+  const arc=target.closest('path.donut-arc[data-i]');
+  const li=target.closest('.legend-item[data-i]');
+  const i=arc?arc.dataset.i:(li?li.dataset.i:null);
+  box.querySelectorAll('path.donut-arc[data-i]').forEach(x=>x.classList.toggle('dim',i!=null&&x.dataset.i!==i));
+  box.querySelectorAll('.legend-item[data-i]').forEach(x=>x.classList.toggle('hl',i!=null&&x.dataset.i===i));
+}
 document.addEventListener('mouseover',e=>{
   const t=e.target;
   if(!t||!t.closest)return;
-  const inBox=t.closest('.donut-wrap');
-  document.querySelectorAll('.donut-wrap').forEach(box=>{
-    if(box!==inBox){clearDonutHL(box);return}
-    const arc=t.closest('path.donut-arc[data-i]');
-    const li=t.closest('.legend-item[data-i]');
-    const i=arc?arc.dataset.i:(li?li.dataset.i:null);
-    box.querySelectorAll('path.donut-arc[data-i]').forEach(x=>x.classList.toggle('dim',i!=null&&x.dataset.i!==i));
-    box.querySelectorAll('.legend-item[data-i]').forEach(x=>x.classList.toggle('hl',i!=null&&x.dataset.i===i));
-  });
+  const box=t.closest('.donut-wrap');
+  if(!box){ if(_hlBox){clearDonutHL(_hlBox); _hlBox=null;} return; }
+  applyDonutHL(box,t);
+});
+document.addEventListener('mouseleave',()=>{ if(_hlBox){clearDonutHL(_hlBox); _hlBox=null;} });
+document.addEventListener('click',e=>{
+  const t=e.target;
+  if(!t||!t.closest)return;
+  const box=t.closest('.donut-wrap');
+  if(box){ applyDonutHL(box,t); }
+  else if(_hlBox){ clearDonutHL(_hlBox); _hlBox=null; }
+});
+document.addEventListener('focusin',e=>{
+  const t=e.target;
+  if(!t||!t.closest)return;
+  const box=t.closest('.donut-wrap');
+  if(box) applyDonutHL(box,t);
+});
+document.addEventListener('click',e=>{
+  const tip=document.querySelector('#trendTip');
+  if(tip && !(e.target&&e.target.closest&&e.target.closest('.trend-hit'))) tip.style.opacity='0';
 });
 
+/* ===== 趋势图尺寸变化重绘 & 切回页面自动刷新过期数据 ===== */
+function observeTrendResize(){
+  const el=$('trend'); if(!el) return;
+  let lastW=el.clientWidth;
+  if(typeof ResizeObserver!=='undefined'){
+    const ro=new ResizeObserver(()=>{
+      const w=el.clientWidth;
+      if(!w||Math.abs(w-lastW)<2) return;
+      lastW=w;
+      clearTimeout(trendResizeTimer);
+      trendResizeTimer=setTimeout(()=>{ if(!limitsMode && trendRows.length) renderTrend(); },120);
+    });
+    ro.observe(el);
+  }
+  window.addEventListener('resize',()=>{
+    clearTimeout(trendResizeTimer);
+    trendResizeTimer=setTimeout(()=>{ if(!limitsMode && trendRows.length && $('trend').clientWidth) renderTrend(); },150);
+  });
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState!=='visible') return;
+  if(limitsMode){ if(Date.now()-_limitsLoadedAt>60000) loadLimits(); return; }
+  if(lastStatsLoadedAt && Date.now()-lastStatsLoadedAt>60000){
+    dataCache.delete(currentTab);
+    modelStatsCache.delete(modelCacheKey(currentTab,'all'));
+    modelStatsCache.delete(modelCacheKey(currentTab,'chat'));
+    load(currentTab);
+  }
+});
+observeTrendResize();
 bridge.ready().then(()=>load(currentTab));
 </script>
 </body>

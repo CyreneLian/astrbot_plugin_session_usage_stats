@@ -91,61 +91,8 @@ class ApiHandler:
             bucket_type = "day"
         try:
             await self.plugin._scan_before_query()
-
-            start, end, window_label, cst = self.plugin._rolling_window(bucket_type)
-            if bucket_type == "day":
-                granularity = "hour"
-                step = timedelta(hours=1)
-                count = 24
-                labels = [(start + step * i).strftime("%m-%d %H:00") for i in range(count)]
-                def key_of(dt):
-                    idx = int((dt - start).total_seconds() // 3600)
-                    return labels[idx] if 0 <= idx < count else None
-            elif bucket_type == "week":
-                granularity = "day"
-                step = timedelta(days=1)
-                count = 7
-                labels = [(start + step * i).strftime("%Y-%m-%d") for i in range(count)]
-                def key_of(dt):
-                    idx = int((dt - start).total_seconds() // 86400)
-                    return labels[idx] if 0 <= idx < count else None
-            elif bucket_type == "year":
-                granularity = "month"
-                count = 12
-                # 最近12个月
-                labels = []
-                cur = start.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                for _ in range(12):
-                    labels.append(cur.strftime("%Y-%m"))
-                    # 增加一个月
-                    year = cur.year + (cur.month // 12)
-                    month = (cur.month % 12) + 1
-                    cur = cur.replace(year=year, month=month)
-                def key_of(dt):
-                    m_str = dt.strftime("%Y-%m")
-                    return m_str if m_str in labels else None
-            elif bucket_type == "all":
-                granularity = "month"
-                labels = []
-                # 从第一笔记录到现在按月生成标签
-                cur = start.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-                while cur <= end:
-                    labels.append(cur.strftime("%Y-%m"))
-                    year = cur.year + (cur.month // 12)
-                    month = (cur.month % 12) + 1
-                    cur = cur.replace(year=year, month=month)
-                def key_of(dt):
-                    m_str = dt.strftime("%Y-%m")
-                    return m_str if m_str in labels else None
-            else:
-                granularity = "day"
-                step = timedelta(days=1)
-                count = 30
-                labels = [(start + step * i).strftime("%Y-%m-%d") for i in range(count)]
-                def key_of(dt):
-                    idx = int((dt - start).total_seconds() // 86400)
-                    return labels[idx] if 0 <= idx < count else None
-
+            spec = self.plugin._window_spec(bucket_type)
+            labels = spec["labels"]
             empty = {
                 k: {
                     "bucket_key": k,
@@ -160,47 +107,25 @@ class ApiHandler:
                 for k in labels
             }
             sessions_by_key: dict[str, set[str]] = {k: set() for k in labels}
-
-            # 线程池中异步查询
-            # 智能选择桶类型：24h/7d 用 hour 桶，30天及以上用 day 桶
-            if bucket_type in ("day", "week"):
-                trend_keys = self.plugin._rolling_hour_bucket_keys(start, end, cst)
-            else:
-                trend_keys = []
-                cur_day = start.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-                end_day = end.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-                while cur_day <= end_day:
-                    trend_keys.append(cur_day.strftime("%Y-%m-%d"))
-                    cur_day += timedelta(days=1)
+            trend_keys = spec["keys"]
+            key_to_label = spec["key_to_label"]
 
             trend_rows = await self.plugin.db.run_async(
                 self.plugin._query_stored_rows_for_trend, trend_keys, bucket_type
             )
-            filled_keys: set[tuple[str, str, str]] = set()
-
             for row in trend_rows:
-                try:
-                    bk = row["bucket_key"]
-                    if " " in bk:
-                        row_dt = datetime.strptime(bk, "%Y-%m-%d %H").replace(tzinfo=cst)
-                    else:
-                        row_dt = datetime.strptime(bk, "%Y-%m-%d").replace(tzinfo=cst)
-                except Exception:
+                raw_key = str(row.get("bucket_key") or "")
+                label = key_to_label.get(raw_key)
+                if label is None or label not in empty:
                     continue
-                key = key_of(row_dt)
-                if key not in empty:
-                    continue
-                item = empty[key]
-                item["round_count"] += int(row["round_count"] or 0)
-                item["user_message_count"] += int(row["user_message_count"] or 0)
-                item["bot_message_count"] += int(row["bot_message_count"] or 0)
-                item["input_tokens"] += int(row["input_tokens"] or 0)
-                item["output_tokens"] += int(row["output_tokens"] or 0)
-                item["total_tokens"] += int(row["total_tokens"] or 0)
-                sessions_by_key[key].add(f"{row['platform_id']}:{row['session_id']}")
-                filled_keys.add((str(row["platform_id"]), str(row["session_id"]), row["bucket_key"]))
-
-
+                item = empty[label]
+                item["round_count"] += int(row.get("round_count") or 0)
+                item["user_message_count"] += int(row.get("user_message_count") or 0)
+                item["bot_message_count"] += int(row.get("bot_message_count") or 0)
+                item["input_tokens"] += int(row.get("input_tokens") or 0)
+                item["output_tokens"] += int(row.get("output_tokens") or 0)
+                item["total_tokens"] += int(row.get("total_tokens") or 0)
+                sessions_by_key[label].add(f"{row['platform_id']}:{row['session_id']}")
 
             data = []
             for key in labels:
@@ -210,16 +135,16 @@ class ApiHandler:
             return jsonify({
                 "ok": True,
                 "bucket_type": bucket_type,
-                "bucket_key": window_label,
-                "window_label": window_label,
-                "granularity": granularity,
-                "start_at": start.isoformat(timespec="seconds"),
-                "end_at": end.isoformat(timespec="seconds"),
+                "bucket_key": spec["window_label"],
+                "window_label": spec["window_label"],
+                "granularity": spec["granularity"],
+                "start_at": spec["start"].isoformat(timespec="seconds"),
+                "end_at": spec["end"].isoformat(timespec="seconds"),
                 "rows": data,
             })
         except Exception as e:
             payload = self.plugin._empty_api_window_payload(bucket_type, "trend", e)
-            payload["granularity"] = "hour" if bucket_type == "day" else "day"
+            payload["granularity"] = "hour" if bucket_type == "day" else ("month" if bucket_type in ("year", "all") else "day")
             return jsonify(payload)
 
     async def _api_model_stats(self):
@@ -230,6 +155,7 @@ class ApiHandler:
         if scope not in ("chat", "all"):
             scope = "chat"
         try:
+            await self.plugin._scan_before_query()
             try:
                 self.plugin._wrap_model_call_providers()
             except Exception as e:
@@ -266,6 +192,12 @@ class ApiHandler:
     async def _api_clear(self):
         """物理清空插件数据库三张统计表 + VACUUM 瘦身（真正的清空）。"""
         try:
+            # 0) 先落盘并丢弃包装器内存缓冲：避免清空后旧缓冲（清空前抓到的调用）又被 flush 回写
+            try:
+                await self.plugin._flush_model_call_buffer()
+            except Exception as e:
+                logger.warning(f"[session_usage_stats] 清空前 flush 模型调用缓冲失败: {e}", exc_info=True)
+
             # ① 物理清空三张统计表（DELETE 全部数据）
             def clear_all():
                 conn = sqlite3.connect(self.plugin.db_path, timeout=10)
@@ -278,6 +210,13 @@ class ApiHandler:
                     conn.close()
             await self.plugin.db.run_async(clear_all)
 
+            # 清空执行期间可能新入队的旧调用也一并丢弃（清空完成后的新调用会重新入 buffer）
+            try:
+                async with self.plugin._model_call_lock:
+                    self.plugin._model_call_buffer.clear()
+            except Exception:
+                pass
+
             # ② 更新扫描游标与同步游标到主库最新，防止 scanner/同步补扫旧数据重建
             last_message_id = self.plugin._get_main_history_max_id()
             self.plugin.db.set_last_message_id(last_message_id)
@@ -286,10 +225,22 @@ class ApiHandler:
                 if main_db_path:
                     mconn = sqlite3.connect(str(main_db_path), timeout=5)
                     try:
-                        ps_max = mconn.execute("SELECT COALESCE(MAX(id),0) FROM provider_stats").fetchone()[0] or 0
+                        existing_main_tables = {
+                            str(r[0])
+                            for r in mconn.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                        for table, cursor_key in (
+                            ("provider_stats", "provider_stats_cursor"),
+                            ("chat_request_stats", "chat_request_stats_cursor"),
+                        ):
+                            if table not in existing_main_tables:
+                                continue
+                            mx = mconn.execute(f"SELECT COALESCE(MAX(id),0) FROM {table}").fetchone()[0] or 0
+                            self.plugin.db.set_sync_cursor(cursor_key, int(mx))
                     finally:
                         mconn.close()
-                    self.plugin.db.set_provider_stats_cursor(int(ps_max))
             except Exception as e:
                 logger.warning(f"[session_usage_stats] 更新同步游标失败: {e}", exc_info=True)
 

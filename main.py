@@ -1,5 +1,5 @@
 """
-AstrBot 模型用量统计插件 v3.0.6
+AstrBot 模型用量统计插件 v3.1.0
 
 功能描述：
 - 统计全部模型的调用次数、Token 消耗和趋势排行
@@ -7,8 +7,8 @@ AstrBot 模型用量统计插件 v3.0.6
 - 支持低开销增量扫描与自动清理
 
 作者: 往昔的涟漪
-版本: 3.0.6
-日期: 2026-08-07
+版本: 3.1.0
+日期: 2026-12-16
 """
 
 import asyncio
@@ -41,7 +41,7 @@ from .core.api import ApiHandler
     "astrbot_plugin_session_usage_stats",
     "往昔的涟漪",
     "统计全部模型调用次数、Token 消耗与趋势排行，支持每日用量告警推送",
-    "3.0.6",
+    "3.1.0",
     "https://github.com/CyreneLian/astrbot_plugin_session_usage_stats",
 )
 class SessionUsageStatsPlugin(Star):
@@ -100,6 +100,7 @@ class SessionUsageStatsPlugin(Star):
         self._model_call_lock = asyncio.Lock()
         self._model_call_buffer: Dict[Tuple[str, str, str, str, str, str], List[int]] = {}
         self._model_call_flush_task: Optional[asyncio.Task] = None
+        self._model_call_flush_debounce_task: Optional[asyncio.Task] = None
         self._wrapped_provider_ids: set[int] = set()
         self._provider_call_context = {}
         self._last_cleanup_at = 0.0
@@ -172,6 +173,15 @@ class SessionUsageStatsPlugin(Star):
                 pass
             except BaseException as e:
                 logger.warning(f"[session_usage_stats] 告警任务停止异常: {e}", exc_info=True)
+
+        if self._model_call_flush_debounce_task and not self._model_call_flush_debounce_task.done():
+            self._model_call_flush_debounce_task.cancel()
+            try:
+                await self._model_call_flush_debounce_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning(f"[session_usage_stats] 取消延迟 flush 任务异常: {e}", exc_info=True)
         
         try:
             await self._flush_model_call_buffer()
@@ -268,29 +278,130 @@ class SessionUsageStatsPlugin(Star):
                 best_path = path
         return best_path if best_score >= 0 else ""
 
-    def _rolling_window(self, bucket_type: str):
+    def _earliest_day_bucket(self) -> str | None:
+        """最早一天（day 桶）的日期键，供「全部历史」窗口定位起点"""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=10)
+            try:
+                row = conn.execute(
+                    "SELECT MIN(k) FROM ("
+                    "SELECT MIN(bucket_key) AS k FROM usage_stats WHERE bucket_type='day' "
+                    "UNION ALL SELECT MIN(bucket_key) FROM model_usage_stats WHERE bucket_type='day' "
+                    "UNION ALL SELECT MIN(bucket_key) FROM model_call_stats WHERE bucket_type='day'"
+                    ")"
+                ).fetchone()
+                if row and row[0]:
+                    return str(row[0])
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"[session_usage_stats] 查询最早统计日期失败: {e}")
+        return None
+
+    def _window_spec(self, bucket_type: str, cst=None) -> dict[str, Any]:
+        """统一生成统计窗口（统计卡片 / 趋势 / 模型统计共用，保证桶边界与标签完全对齐）。
+
+        - day:   最近 24 个小时桶（当前小时往前 23 小时），hour 桶
+        - week:  最近 7 个自然日（含今天），day 桶
+        - month: 最近 30 个自然日（含今天），day 桶
+        - year:  最近 12 个自然月（含当前月），day 桶，趋势按月展示
+        - all:   从最早一条统计记录所在月份起，day 桶，趋势按月展示
+
+        说明：清空数据不裁剪时间窗口；清空后窗口内无数据的桶照常保留并显示为 0
+        （与从未产生数据的实例表现一致），避免趋势图横轴突然缩短。
+        """
         from zoneinfo import ZoneInfo
-        cst = ZoneInfo("Asia/Shanghai")
+
+        if bucket_type not in ("day", "week", "month", "year", "all"):
+            bucket_type = "day"
+        cst = cst or ZoneInfo("Asia/Shanghai")
         now = datetime.now(cst)
+        end = now
+
+        if bucket_type == "day":
+            end_bucket = now.replace(minute=0, second=0, microsecond=0)
+            start_bucket = end_bucket - timedelta(hours=23)
+            keys: list[str] = []
+            labels: list[str] = []
+            cur = start_bucket
+            while cur <= end_bucket:
+                keys.append(cur.strftime("%Y-%m-%d %H"))
+                labels.append(cur.strftime("%m-%d %H:00"))
+                cur += timedelta(hours=1)
+            return {
+                "bucket_type": bucket_type,
+                "start": start_bucket,
+                "end": end,
+                "window_label": "过去 24 小时",
+                "cst": cst,
+                "query_bucket": "hour",
+                "granularity": "hour",
+                "keys": keys,
+                "labels": labels,
+                "key_to_label": {k: l for k, l in zip(keys, labels)},
+            }
+
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         if bucket_type == "week":
-            start = now - timedelta(days=7)
-            label = "过去 7 天"
+            start_day = today - timedelta(days=6)
+            window_label = "过去 7 天"
+            granularity = "day"
         elif bucket_type == "month":
-            start = now - timedelta(days=30)
-            label = "过去 30 天"
+            start_day = today - timedelta(days=29)
+            window_label = "过去 30 天"
+            granularity = "day"
         elif bucket_type == "year":
-            start = now - timedelta(days=365)
-            label = "过去 1 年"
-        elif bucket_type == "all":
-            start = datetime(2000, 1, 1, tzinfo=cst)
-            label = "全部历史"
+            total_months = now.year * 12 + (now.month - 1) - 11
+            start_day = datetime(total_months // 12, total_months % 12 + 1, 1, tzinfo=cst)
+            window_label = "过去 1 年"
+            granularity = "month"
         else:
-            start = now - timedelta(hours=24)
-            label = "过去 24 小时"
-        clear_at = self._get_clear_at(cst)
-        if clear_at and clear_at > start:
-            start = clear_at
-        return start, now, label, cst
+            earliest_text = self._earliest_day_bucket()
+            start_day = today
+            if earliest_text:
+                try:
+                    start_day = datetime.strptime(earliest_text[:10], "%Y-%m-%d").replace(tzinfo=cst)
+                except Exception:
+                    start_day = today
+            if start_day > today:
+                start_day = today
+            window_label = "全部历史"
+            granularity = "month"
+
+        keys = []
+        d = start_day
+        while d <= today:
+            keys.append(d.strftime("%Y-%m-%d"))
+            d += timedelta(days=1)
+        if bucket_type in ("year", "all"):
+            labels = []
+            seen_months = set()
+            for k in keys:
+                month_label = k[:7]
+                if month_label not in seen_months:
+                    seen_months.add(month_label)
+                    labels.append(month_label)
+            key_to_label = {k: k[:7] for k in keys}
+        else:
+            labels = list(keys)
+            key_to_label = {k: k for k in keys}
+        return {
+            "bucket_type": bucket_type,
+            "start": start_day,
+            "end": end,
+            "window_label": window_label,
+            "cst": cst,
+            "query_bucket": "day",
+            "granularity": granularity,
+            "keys": keys,
+            "labels": labels,
+            "key_to_label": key_to_label,
+        }
+
+    def _rolling_window(self, bucket_type: str):
+        """兼容旧调用：返回对齐后的窗口起止、标签与时区"""
+        spec = self._window_spec(bucket_type)
+        return spec["start"], spec["end"], spec["window_label"], spec["cst"]
 
     def _get_clear_at(self, cst=None):
         try:
@@ -316,8 +427,8 @@ class SessionUsageStatsPlugin(Star):
     ) -> list[dict[str, Any]]:
         keys = [str(k) for k in (bucket_keys or []) if str(k)]
         if keys:
-            # 根据 bucket_type 推断查询桶：24h/7d 用 hour 桶，30天及以上用 day 桶
-            query_bucket_type = "hour" if bucket_type in ("day", "week") else "day"
+            # 根据 bucket_type 推断查询桶：仅 24h 用 hour 桶，其余用 day 桶
+            query_bucket_type = "hour" if bucket_type == "day" else "day"
             min_key = min(keys)
             max_key = max(keys)
             sql = """
@@ -371,8 +482,8 @@ class SessionUsageStatsPlugin(Star):
         keys = [str(k) for k in (keys or []) if str(k)]
         if not keys:
             return []
-        # 根据 bucket_type 推断查询桶：24h/7d 用 hour 桶，30天及以上用 day 桶
-        query_bucket_type = "hour" if bucket_type in ("day", "week") else "day"
+        # 根据 bucket_type 推断查询桶：仅 24h 用 hour 桶，其余用 day 桶
+        query_bucket_type = "hour" if bucket_type == "day" else "day"
         min_key = min(keys)
         max_key = max(keys)
         sql = """
@@ -404,42 +515,25 @@ class SessionUsageStatsPlugin(Star):
         return out
 
     def _query_rolling_usage(self, bucket_type: str, platform_id: str | None = None, session_id: str | None = None):
-        start, end, window_label, cst = self._rolling_window(bucket_type)
+        spec = self._window_spec(bucket_type)
         grouped: dict[tuple[str, str], dict[str, Any]] = {}
 
-        # 智能选择桶类型：24h/7d 用 hour 桶，30天及以上用 day 桶（避免 hour 桶 30 天清理限制）
-        if bucket_type in ("day", "week"):
-            keys = self._rolling_hour_bucket_keys(start, end, cst)
-        else:
-            keys = []
-            cur_day = start.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-            end_day = end.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-            while cur_day <= end_day:
-                keys.append(cur_day.strftime("%Y-%m-%d"))
-                cur_day += timedelta(days=1)
-
-        for row in self._query_stored_bucket_rows(bucket_type, platform_id, session_id, keys):
+        for row in self._query_stored_bucket_rows(bucket_type, platform_id, session_id, spec["keys"]):
             key = (str(row["platform_id"]), str(row["session_id"]))
             grouped[key] = row
 
         # 数据来源单一：会话统计只读插件 usage_stats（不再从主库历史表兜底）
-        return sorted(grouped.values(), key=lambda x: x["total_tokens"], reverse=True), window_label, start, end
+        return (
+            sorted(grouped.values(), key=lambda x: x["total_tokens"], reverse=True),
+            spec["window_label"],
+            spec["start"],
+            spec["end"],
+        )
 
     def _query_model_usage(self, bucket_type: str, scope: str = "chat"):
-        start, end, window_label, cst = self._rolling_window(bucket_type)
-        # 智能选择桶类型：24h/7d 视图使用精确到小时的 hour 桶，30天及以上视图使用 day 桶（避免 hour 桶 30 天清理限制）
-        if bucket_type in ("day", "week"):
-            query_bucket = "hour"
-            keys = self._rolling_hour_bucket_keys(start, end, cst)
-        else:
-            query_bucket = "day"
-            keys = []
-            cur_day = start.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-            end_day = end.astimezone(cst).replace(hour=0, minute=0, second=0, microsecond=0)
-            while cur_day <= end_day:
-                keys.append(cur_day.strftime("%Y-%m-%d"))
-                cur_day += timedelta(days=1)
-                
+        spec = self._window_spec(bucket_type)
+        query_bucket = spec["query_bucket"]
+        keys = spec["keys"]
         min_key = min(keys) if keys else None
         max_key = max(keys) if keys else None
         params = [query_bucket, min_key, max_key] if min_key and max_key else ["__none__", "__none__", "__none__"]
@@ -529,7 +623,7 @@ class SessionUsageStatsPlugin(Star):
             key=lambda r: (int(r.get("total_tokens") or 0), int(r.get("call_count") or 0)),
             reverse=True,
         )
-        return out, window_label, start, end
+        return out, spec["window_label"], spec["start"], spec["end"]
 
     def _get_main_history_max_id(self) -> int:
         import sqlite3 as _sqlite3
@@ -548,17 +642,19 @@ class SessionUsageStatsPlugin(Star):
         if reason != "manual" and now_ts - self._last_cleanup_at < 3600:
             return {"deleted_usage": 0, "deleted_model_usage": 0, "deleted_model_call": 0, "vacuumed": 0}
 
-        now_utc = datetime.now(timezone.utc)
+        # updated_at 写入的是 datetime.now().isoformat()（容器本地时间 naive 字符串），
+        # 清理阈值必须用同一时区的本地 naive 时间，避免 UTC 偏移比较造成 8 小时误差
+        now_local = datetime.now()
         
         # 1. 超过 30 天的小时桶固定自动清除（不可关闭）
-        cutoff_30d = now_utc - timedelta(days=30)
+        cutoff_30d = now_local - timedelta(days=30)
         cutoff_30d_iso = cutoff_30d.isoformat(timespec="seconds")
 
         # 2. 超过保留天数（默认 365 天）的数据完全清除（仅在 auto_cleanup_enabled 时触发）
         cutoff_retention_iso = None
         if self.auto_cleanup_enabled:
             retention_days = max(1, int(self.auto_cleanup_retention_days or 365))
-            cutoff_retention = now_utc - timedelta(days=retention_days)
+            cutoff_retention = now_local - timedelta(days=retention_days)
             cutoff_retention_iso = cutoff_retention.isoformat(timespec="seconds")
 
         # 自动清理不重组数据库文件（VACUUM），仅手动物理清空（_api_clear）时执行 VACUUM
@@ -723,8 +819,8 @@ class SessionUsageStatsPlugin(Star):
 
         global_used, session_used = await self.db.run_async(_query)
 
-        # ① 全局每日限制（填 0 不启用）
-        if self.limit_global_default > 0 and global_used > self.limit_global_default:
+        # ① 全局每日限制（填 0 不启用）；用量写入在回复完成后，达到阈值即应拦截，避免多放行一轮
+        if self.limit_global_default > 0 and global_used >= self.limit_global_default:
             return (
                 f"⛔ 今日全局用量已达限制（{global_used:,} / {self.limit_global_default:,} {unit}），"
                 f"模型调用将在明天 00:00（北京时间）恢复。"
@@ -732,7 +828,7 @@ class SessionUsageStatsPlugin(Star):
 
         # ② 单会话限制（面板可豁免本会话 / 覆盖阈值 / 单独启用，未设置则跟随插件默认）
         try:
-            override = self.db.get_session_limit(platform_id, session_id)
+            override = await self.db.run_async(self.db.get_session_limit, platform_id, session_id)
         except Exception:
             override = None
         session_on = True
@@ -742,7 +838,7 @@ class SessionUsageStatsPlugin(Star):
                 session_on = bool(override["limit_enabled"])
             if override.get("limit_value") is not None:
                 session_limit = override["limit_value"]
-        if session_on and session_limit > 0 and session_used > session_limit:
+        if session_on and session_limit > 0 and session_used >= session_limit:
             return (
                 f"⛔ 本会话今日用量已达限制（{session_used:,} / {session_limit:,} {unit}），"
                 f"将在明天 00:00（北京时间）恢复。"
@@ -785,150 +881,6 @@ class SessionUsageStatsPlugin(Star):
                         total_inc=total_tokens,
                     )
             await self.db.run_async(run_upsert)
-
-    def _safe_attr(self, obj: Any, name: str) -> Any:
-        if obj is None:
-            return None
-        if isinstance(obj, dict):
-            return obj.get(name)
-        try:
-            return getattr(obj, name, None)
-        except Exception:
-            return None
-
-    def _provider_stats_model_info(self, event: AstrMessageEvent | None = None, max_age_seconds: int = 600) -> tuple[str, str]:
-        if not event:
-            return "", ""
-        try:
-            umo = str(getattr(event, "unified_msg_origin", None) or "").strip()
-            if not umo:
-                return "", ""
-            db_path = self._resolve_main_db_path()
-            if not db_path:
-                return "", ""
-            conn = sqlite3.connect(str(db_path), timeout=5)
-            try:
-                row = conn.execute(
-                    """
-                    SELECT provider_model, provider_id, end_time, created_at
-                    FROM provider_stats
-                    WHERE umo=? AND status='completed'
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (umo,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if not row:
-                return "", ""
-            provider_model, provider_id, end_time, _created_at = row
-            try:
-                if end_time and abs(datetime.now().timestamp() - float(end_time)) > max_age_seconds:
-                    return "", ""
-            except Exception:
-                pass
-            return str(provider_model or "").strip()[:160], str(provider_id or "").strip()[:120]
-        except Exception as e:
-            logger.debug(f"[session_usage_stats] 从 provider_stats 提取模型信息失败: {e}", exc_info=True)
-            return "", ""
-
-    def _extract_event_model_info(self, response: LLMResponse, run_context: Any = None, event: AstrMessageEvent | None = None) -> tuple[str, str]:
-        model_keys = (
-            "model", "model_name", "model_id", "llm_model", "deployment",
-            "deployment_name", "engine"
-        )
-        provider_keys = ("provider", "provider_name", "provider_id", "provider_type", "platform", "type")
-
-        def pick(obj: Any, keys: tuple[str, ...]) -> str:
-            queue = [obj]
-            seen = set()
-            while queue:
-                cur = queue.pop(0)
-                if cur is None:
-                    continue
-                ident = id(cur)
-                if ident in seen:
-                    continue
-                seen.add(ident)
-                for k in keys:
-                    v = self._safe_attr(cur, k)
-                    if v and not isinstance(v, (dict, list, tuple, set)):
-                        text = str(v).strip()
-                        if text:
-                            return text
-                for child_key in (
-                    "raw_completion", "metadata", "meta", "raw", "extra", "response",
-                    "provider", "llm", "curr_llm", "using_provider", "context", "request", "req"
-                ):
-                    child = self._safe_attr(cur, child_key)
-                    if child is not None and not isinstance(child, (str, int, float, bool)):
-                        queue.append(child)
-            return ""
-
-        model_name = ""
-        provider_name = ""
-
-        try:
-            ps_model, ps_provider = self._provider_stats_model_info(event)
-            if ps_model:
-                model_name = ps_model
-            if ps_provider:
-                provider_name = ps_provider
-        except Exception:
-            pass
-
-        try:
-            recent = getattr(self, "_recent_chat_call_context", {}) or {}
-            ts = float(recent.get("ts") or 0)
-            if (not model_name or not provider_name) and ts and datetime.now().timestamp() - ts <= 30:
-                if not model_name:
-                    model_name = str(recent.get("model_name") or "").strip()
-                if not provider_name:
-                    provider_name = str(recent.get("provider_name") or "").strip()
-        except Exception:
-            pass
-
-        raw = getattr(response, "raw_completion", None)
-        model_name = model_name or pick(response, model_keys) or pick(run_context, model_keys)
-        if not model_name or model_name == "unknown":
-            model_name = self._pick_model_from_raw_completion(raw) or model_name
-        provider_name = provider_name or pick(response, provider_keys) or pick(run_context, provider_keys)
-
-        if not provider_name:
-            try:
-                mod = getattr(raw.__class__, "__module__", "") if raw else ""
-                if "openai" in mod:
-                    provider_name = "openai"
-                elif "google" in mod or "genai" in mod:
-                    provider_name = "gemini"
-                elif "anthropic" in mod:
-                    provider_name = "anthropic"
-            except Exception:
-                pass
-
-        if model_name and self._is_generic_provider_name(provider_name):
-            resolved_provider = self._provider_name_from_config_model(model_name, provider_name)
-            if resolved_provider:
-                provider_name = resolved_provider
-
-        if not model_name or self._is_generic_provider_name(provider_name):
-            try:
-                umo = getattr(event, "unified_msg_origin", None) if event else None
-                provider = self.context.get_using_provider(umo=umo)
-                if provider:
-                    fallback_model, fallback_provider = self._provider_display_name(provider)
-                    if not model_name:
-                        getter = getattr(provider, "get_model", None)
-                        model_name = str((getter() if callable(getter) else fallback_model) or "").strip()
-                    if self._is_generic_provider_name(provider_name):
-                        provider_name = fallback_provider
-            except Exception:
-                pass
-
-        if model_name == provider_name and provider_name != "unknown":
-            provider_name = "unknown"
-        return str(model_name or "unknown")[:160], str(provider_name or "unknown")[:120]
 
     def _provider_display_name(self, provider: Any) -> tuple[str, str]:
         pname = "unknown"
@@ -1065,6 +1017,33 @@ class SessionUsageStatsPlugin(Star):
             vals[1] += int(input_tokens or 0)
             vals[2] += int(output_tokens or 0)
             vals[3] += total_tokens
+        self._schedule_model_call_flush()
+
+    def _schedule_model_call_flush(self, delay: float = 1.0):
+        """调用写入 buffer 后延迟 1 秒合并 flush，缩短异常退出时后台调用的丢失窗口。"""
+        if self._stopping:
+            return
+        task = self._model_call_flush_debounce_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run():
+            try:
+                await asyncio.sleep(delay)
+                await self._flush_model_call_buffer()
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.error(f"[session_usage_stats] 延迟 flush 模型调用统计失败: {e}", exc_info=True)
+
+        try:
+            self._model_call_flush_debounce_task = loop.create_task(_run())
+        except Exception:
+            self._model_call_flush_debounce_task = None
 
     async def _flush_model_call_buffer(self):
         try:
@@ -1309,7 +1288,7 @@ class SessionUsageStatsPlugin(Star):
 
         # 候选告警（key, 内容）；是否发送以数据库原子抢占结果为准
         global_msg = None
-        if daily_threshold > 0 and global_total > daily_threshold:
+        if daily_threshold > 0 and global_total >= daily_threshold:
             global_msg = (
                 f"⚠️ 模型用量全局告警（{today}）\n"
                 f"全局累计消耗：{global_total:,} {metric_unit}\n"
@@ -1327,7 +1306,7 @@ class SessionUsageStatsPlugin(Star):
             threshold = override.get("alert_value")
             if threshold is None:
                 threshold = session_default_threshold
-            if threshold and threshold > 0 and used > threshold:
+            if threshold and threshold > 0 and used >= threshold:
                 candidates.append((
                     f"session:{platform_id}:{session_id}",
                     f"• {platform_id} / {session_id}：{used:,} {metric_unit}（阈值 {threshold:,}）",
@@ -1550,64 +1529,82 @@ class SessionUsageStatsPlugin(Star):
         return False
 
     async def sync_model_usage_from_provider_stats(self) -> int:
-        """从主库 provider_stats 增量同步对话模型调用到插件 model_usage_stats。
+        """从主库统计表增量同步对话模型调用到插件 model_usage_stats。
 
-        对话模型的权威来源是 AstrBot 主库 provider_stats（AstrBot 核心记录，不依赖插件存活）。
-        此处按 provider_stats.id 游标增量同步，避免事件捕获漏记导致对话模型数据永久缺失。
+        兼容两代 AstrBot 主库表（与 AstrBot 自身 chat_usage 的并集口径一致）：
+        - chat_request_stats：AstrBot 4.28+ 的请求级统计（新版原生对话只写此表）；
+        - provider_stats：旧版逐轮统计表（历史数据保留，旧版本原生对话写此表）。
+        两张表各自使用独立游标（chat_request_stats_cursor / provider_stats_cursor）。
         """
         main_db_path = self._resolve_main_db_path()
         if not main_db_path:
             return 0
 
+        # 同步前先把包装器内存缓冲落盘：否则主库同步先扣减、缓冲后 flush，
+        # 会导致扣减落空并在 model_call_stats 永久残留对话调用（全部模型 scope 会重复计入）。
+        try:
+            await self._flush_model_call_buffer()
+        except Exception as e:
+            logger.warning(f"[session_usage_stats] 同步前 flush 模型调用缓冲失败: {e}", exc_info=True)
+
         def _sync():
-            cursor = self.db.get_provider_stats_cursor()
             conn = sqlite3.connect(str(main_db_path), timeout=10)
             try:
-                # 首次同步：游标为 0 时初始化为主库当前最大 id，
-                # 跳过已有历史（避免与事件捕获时期的数据重复），只同步之后的新调用。
-                if not cursor:
-                    cur_max = conn.execute(
-                        "SELECT COALESCE(MAX(id),0) FROM provider_stats WHERE status='completed'"
-                    ).fetchone()[0] or 0
-                    if cur_max:
-                        self.db.set_provider_stats_cursor(int(cur_max))
-                        return 0
-                rows = conn.execute(
-                    """
-                    SELECT id, umo, provider_id, provider_model,
-                           token_input_other, token_input_cached, token_output, created_at
-                    FROM provider_stats
-                    WHERE id > ? AND status='completed'
-                    ORDER BY id ASC
-                    """,
-                    (int(cursor),),
-                ).fetchall()
+                existing = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                table_specs = []
+                if "chat_request_stats" in existing:
+                    table_specs.append(("chat_request_stats", "chat_request_stats_cursor"))
+                if "provider_stats" in existing:
+                    table_specs.append(("provider_stats", "provider_stats_cursor"))
+
+                loaded = []
+                for table, cursor_key in table_specs:
+                    cursor = int(self.db.get_sync_cursor(cursor_key))
+                    rows = conn.execute(
+                        f"""
+                        SELECT id, umo, provider_id, provider_model,
+                               token_input_other, token_input_cached, token_output, created_at
+                        FROM {table}
+                        WHERE id > ? AND status='completed'
+                        ORDER BY id ASC
+                        """,
+                        (cursor,),
+                    ).fetchall()
+                    if rows:
+                        loaded.append((cursor_key, rows))
             finally:
                 conn.close()
 
-            if not rows:
+            if not loaded:
                 return 0
 
-            max_id = cursor
             now = datetime.now().isoformat(timespec="seconds")
-            for row in rows:
-                rec_id, umo, provider_id, provider_model, in_other, in_cached, out, created_at = row
-                max_id = max(max_id, int(rec_id))
-                try:
-                    # 解析 umo：platform:MessageType:session_id
-                    parts = str(umo or "").split(":", 2)
-                    if len(parts) < 3:
-                        continue
-                    platform_id = parts[0].strip()
-                    session_id = parts[2].strip()
-                    if not platform_id or not session_id:
+            processed_total = 0
+            for cursor_key, rows in loaded:
+                for row in rows:
+                    rec_id, umo, provider_id, provider_model, in_other, in_cached, out, created_at = row
+                    rec_id = int(rec_id)
+                    try:
+                        # 解析 umo：platform:MessageType:session_id
+                        parts = str(umo or "").split(":", 2)
+                        if len(parts) < 3:
+                            raise ValueError("invalid umo")
+                        platform_id = parts[0].strip()
+                        session_id = parts[2].strip()
+                        model_name = str(provider_model or "").strip()
+                        if not platform_id or not session_id or not model_name:
+                            raise ValueError("missing platform/session/model")
+                    except Exception:
+                        # 无效数据行/后台无会话记录跳过并推进游标，避免阻塞后续同步
+                        self.db.set_sync_cursor(cursor_key, rec_id)
                         continue
 
-                    model_name = str(provider_model or "").strip()
                     provider_name = str(provider_id or "").strip()
-                    if not model_name:
-                        continue
-
                     input_tokens = int(in_other or 0) + int(in_cached or 0)
                     output_tokens = int(out or 0)
                     total_tokens = input_tokens + output_tokens
@@ -1640,11 +1637,10 @@ class SessionUsageStatsPlugin(Star):
                             output_dec=output_tokens,
                             total_dec=total_tokens,
                         )
-                except Exception:
-                    continue
-
-            self.db.set_provider_stats_cursor(max_id)
-            return len(rows)
+                    # 每成功处理一行就推进游标：写入异常时该行会被重试，已写入行不会重复累加
+                    self.db.set_sync_cursor(cursor_key, rec_id)
+                    processed_total += 1
+            return processed_total
 
         try:
             return await self.db.run_async(_sync)
